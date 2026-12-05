@@ -1,0 +1,26 @@
+# Binaries & build artifacts
+dist/
+*.exe
+*.dll
+*.so
+*.dylib
+*.syso
+
+# Test & coverage
+*.test
+*.out
+coverage.txt
+
+# Local runtime state & logs
+*.log
+*.old
+*.bak
+config.json
+runtime_state.json
+daemon.json
+
+# OS / IDE metadata
+.DS_Store
+Thumbs.db
+.idea/
+.vscode/
