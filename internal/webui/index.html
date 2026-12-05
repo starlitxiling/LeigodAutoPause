@@ -522,7 +522,7 @@
     <header class="top-header">
       <div>
         <h1 class="brand-title">雷神加速器 · 自动停加速与暂停守护</h1>
-        <p class="brand-subtitle">零侵入原版守护（零闪退 · 永久免疫官方更新）· 点 × 即停加速并暂停时长 · 关机自动防漏</p>
+        <p class="brand-subtitle">随雷神打开自动唤醒 · 关雷神停加速并暂停后自动退出（平时 0 后台进程 · 永久免疫更新）</p>
       </div>
       <div class="header-actions">
         <button type="button" class="btn-secondary" id="btn-open-logs">查看运行日志</button>
@@ -546,9 +546,9 @@
 
       <div class="metrics-grid">
         <div class="metric-box">
-          <div class="metric-label">开机无感后台服务</div>
+          <div class="metric-label">后台守护运行方式</div>
           <div class="metric-value" id="val-daemon"><span class="skeleton-block" style="width:90px;"></span></div>
-          <div class="metric-note" id="note-daemon">检测计划任务中</div>
+          <div class="metric-note" id="note-daemon">检测系统触发器中</div>
         </div>
         <div class="metric-box">
           <div class="metric-label">客户端监听与游戏监控</div>
@@ -574,7 +574,18 @@
     <!-- Card 2: Behavior & Strategy Settings -->
     <section class="card" aria-labelledby="settings-heading">
       <div class="card-header">
-        <h2 class="card-title" id="settings-heading">关闭、关机与游戏监控策略</h2>
+        <h2 class="card-title" id="settings-heading">按需唤醒、关闭与游戏监控策略</h2>
+      </div>
+
+      <div class="form-row">
+        <div class="row-info">
+          <div class="row-title">后台守护启动方式</div>
+          <div class="row-desc">默认仅在你打开雷神时由系统事件自动唤醒，关闭雷神暂停时长后立即自动退出</div>
+        </div>
+        <select id="sel-run-mode" name="run_mode" aria-label="后台守护启动方式">
+          <option value="on_demand" selected>随雷神按需启停（平时 0 后台进程）</option>
+          <option value="always_on">开机无感常驻后台</option>
+        </select>
       </div>
 
       <div class="form-row">
@@ -745,18 +756,31 @@
         const badge = document.getElementById("overall-badge");
         const badgeText = document.getElementById("overall-badge-text");
 
+        const runMode = (snap.config && snap.config.run_mode) || "on_demand";
         if (fullyGuarded) {
           badge.className = "status-pill ok";
-          badgeText.textContent = "零侵入守护已生效 · 免疫更新";
+          badgeText.textContent = runMode === "on_demand" ? "随雷神按需启停已生效 · 免疫更新" : "零侵入常驻守护已生效 · 免疫更新";
         } else {
           badge.className = "status-pill warn";
           badgeText.textContent = "尚未完成永久守护安装";
         }
 
-        document.getElementById("val-daemon").textContent =
-          snap.daemon_running && snap.task_installed ? "运行中 · 开机自启" : (snap.task_installed ? "计划任务已注册" : "待安装");
-        document.getElementById("note-daemon").textContent =
-          snap.daemon_running ? ("PID " + snap.daemon_pid + (snap.elevated ? " · 管理员权限" : "")) : "点击下方主按钮一键部署";
+        if (!snap.task_installed) {
+          document.getElementById("val-daemon").textContent = "待安装";
+          document.getElementById("note-daemon").textContent = "点击下方主按钮一键部署";
+        } else if (runMode === "on_demand") {
+          document.getElementById("val-daemon").textContent =
+            snap.daemon_running ? "随雷神守护中" : "按需待命 · 0 后台";
+          document.getElementById("note-daemon").textContent =
+            snap.daemon_running
+              ? ("PID " + snap.daemon_pid + " · 关雷神即自动退出")
+              : "打开雷神自动唤醒 · 关雷神自退";
+        } else {
+          document.getElementById("val-daemon").textContent =
+            snap.daemon_running ? "常驻运行中" : "开机自启已就绪";
+          document.getElementById("note-daemon").textContent =
+            snap.daemon_running ? ("PID " + snap.daemon_pid + (snap.elevated ? " · 管理员权限" : "")) : "登录桌面自动启动";
+        }
 
         if (!snap.asar_exists) {
           document.getElementById("val-asar").textContent = "未定位到雷神目录";
@@ -796,6 +820,7 @@
         }
 
         if (populateInputs && snap.config) {
+          document.getElementById("sel-run-mode").value = snap.config.run_mode || "on_demand";
           document.getElementById("sel-close-action").value = snap.config.close_action || "exit_and_pause";
           document.getElementById("chk-game-monitor").checked = Boolean(snap.config.game_monitor_enabled);
           const gSec = String(snap.config.grace_period_seconds || 600);
@@ -874,6 +899,7 @@
         try {
           await apiCall("/api/config", "POST", {
             leigod_dir: document.getElementById("inp-leigod-dir").value.trim(),
+            run_mode: document.getElementById("sel-run-mode").value,
             close_action: document.getElementById("sel-close-action").value,
             game_monitor_enabled: document.getElementById("chk-game-monitor").checked,
             grace_period_seconds: Number(document.getElementById("sel-grace-sec").value) || 600,
@@ -969,6 +995,12 @@
           btn.disabled = false;
           btn.textContent = "确认卸载并还原";
         }
+      });
+
+      window.addEventListener("pagehide", () => {
+        try {
+          navigator.sendBeacon("/api/ui-close?t=" + encodeURIComponent(authToken), "");
+        } catch (_) {}
       });
 
       loadStatus(true);

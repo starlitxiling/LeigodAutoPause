@@ -21,9 +21,12 @@ import (
 
 const (
 	WatchInterval             = 800 * time.Millisecond
-	MinStableVisibleTicks     = 4 // ~3.2s continuous visible window on same PID before arming × close-to-tray
-	HiddenTrayConfirmTicks    = 3 // ~2.4s hidden on same PID without launcher running
-	ProcessExitConfirmTicks   = 5 // ~4.0s with neither leigod.exe nor leigod_launcher.exe running
+	MinStableVisibleTicks     = 4  // ~3.2s continuous visible window on same PID before arming × close-to-tray
+	HiddenTrayConfirmTicks    = 3  // ~2.4s hidden on same PID without launcher running
+	ProcessExitConfirmTicks   = 5  // ~4.0s with neither leigod.exe nor leigod_launcher.exe running
+	StartupIdleMaxTicks       = 45 // ~36s grace on cold start when woken before leigod.exe appears
+	PostCloseIdleMaxTicks     = 10 // ~8s grace after UI panel closes once Leigod already exited
+	ActiveUIClientWindowSec   = 8
 	RecentCleanPauseWindowSec = 10
 )
 
@@ -56,16 +59,19 @@ type Guardian struct {
 	shutdownClient *leigodapi.Client
 	isDaemonMode   bool
 
-	mu                   sync.Mutex
-	wasLeigodRunning     bool
-	trackedMainPID       uint32
-	visibleStableTicks   int
-	hiddenWindowTicks    int
-	exitConfirmTicks     int
-	monitorState         string
-	graceDeadlineUnix    int64
-	lastGuardAction      string
-	shutdownRequest      chan struct{}
+	mu                     sync.Mutex
+	wasLeigodRunning       bool
+	hasGuardedSession      bool
+	trackedMainPID         uint32
+	visibleStableTicks     int
+	hiddenWindowTicks      int
+	exitConfirmTicks       int
+	idleWithoutLeigodTicks int
+	lastUIPollUnix         int64
+	monitorState           string
+	graceDeadlineUnix      int64
+	lastGuardAction        string
+	shutdownRequest        chan struct{}
 }
 
 func NewGuardian(store *config.Store, isDaemonMode bool) *Guardian {
@@ -87,6 +93,34 @@ func (g *Guardian) RequestDaemonStop() {
 	default:
 		close(g.shutdownRequest)
 	}
+}
+
+func (g *Guardian) TouchUIClient() {
+	g.mu.Lock()
+	g.lastUIPollUnix = time.Now().Unix()
+	g.mu.Unlock()
+}
+
+func (g *Guardian) hasRecentUIClientLocked() bool {
+	if g.lastUIPollUnix == 0 {
+		return false
+	}
+	return time.Now().Unix()-g.lastUIPollUnix <= ActiveUIClientWindowSec
+}
+
+func (g *Guardian) maybeAutoExitOnDemand(cfg *config.Config, reason string) bool {
+	if !g.isDaemonMode || cfg.RunMode != config.RunModeOnDemand {
+		return false
+	}
+	g.mu.Lock()
+	uiActive := g.hasRecentUIClientLocked()
+	g.mu.Unlock()
+	if uiActive {
+		return false
+	}
+	g.store.AppendLog("雷神已关闭且暂停流程完成，按需守护自动退出 (" + reason + " · 恢复 0 后台驻留)")
+	g.RequestDaemonStop()
+	return true
 }
 
 // EnsureCleanOfficialAsar guarantees resources/app.asar is 100% unmodified official version
@@ -335,8 +369,18 @@ func (g *Guardian) SaveManualToken(ctx context.Context, rawToken string) (*leigo
 func (g *Guardian) RunWatchLoop(ctx context.Context) {
 	_ = g.EnsureCleanOfficialAsar()
 	_, _ = g.ResolveEffectiveToken()
-	g.store.AppendLog("零侵入无感后台守护循环已启动 (兼容 verify_app_asar=1 官方校验)")
+	cfg, _ := g.store.LoadConfig()
+	if cfg.RunMode == config.RunModeOnDemand {
+		g.store.AppendLog("随雷神按需守护已唤醒 (关闭雷神暂停后将自动退出，平时 0 后台进程)")
+	} else {
+		g.store.AppendLog("零侵入无感后台常驻守护已启动 (兼容 verify_app_asar=1 官方校验)")
+	}
 	g.watchTick()
+	select {
+	case <-g.shutdownRequest:
+		return
+	default:
+	}
 
 	ticker := time.NewTicker(WatchInterval)
 	defer ticker.Stop()
@@ -349,6 +393,11 @@ func (g *Guardian) RunWatchLoop(ctx context.Context) {
 			return
 		case <-ticker.C:
 			g.watchTick()
+			select {
+			case <-g.shutdownRequest:
+				return
+			default:
+			}
 		}
 	}
 }
@@ -397,8 +446,9 @@ func (g *Guardian) processSnapshotTick(
 
 	// Case 1: leigod.exe is NOT currently running.
 	// IMPORTANT: Never kill anything immediately! During Leigod startup/hot-update,
-	// bootstrapper leigod.exe exits while leigod_launcher.exe spawns the real leigod.exe + leishenSdk.exe.
+	// bootstrapper leigod.exe exits while leigod_launcher.exe or updater.exe spawns the real leigod.exe + leishenSdk.exe.
 	if !procSnap.Running {
+		updaterRunning := procSnap.RunningProcesses != nil && procSnap.RunningProcesses["updater.exe"]
 		g.trackedMainPID = 0
 		g.visibleStableTicks = 0
 		g.hiddenWindowTicks = 0
@@ -407,12 +457,29 @@ func (g *Guardian) processSnapshotTick(
 
 		if !g.wasLeigodRunning {
 			g.exitConfirmTicks = 0
+			if procSnap.LauncherRunning || updaterRunning {
+				g.idleWithoutLeigodTicks = 0
+				g.mu.Unlock()
+				return "idle-waiting-launcher"
+			}
+			g.idleWithoutLeigodTicks++
+			maxIdle := StartupIdleMaxTicks
+			if g.hasGuardedSession {
+				maxIdle = PostCloseIdleMaxTicks
+			}
+			uiActive := g.hasRecentUIClientLocked()
+			if g.isDaemonMode && cfg.RunMode == config.RunModeOnDemand && !uiActive && g.idleWithoutLeigodTicks >= maxIdle {
+				g.mu.Unlock()
+				g.store.AppendLog("当前雷神客户端未在运行，按需守护自动退出 (恢复 0 后台驻留)")
+				g.RequestDaemonStop()
+				return "on-demand-idle-exit"
+			}
 			g.mu.Unlock()
 			return "idle"
 		}
 
-		if procSnap.LauncherRunning {
-			// Launcher handoff in progress — wait patiently!
+		if procSnap.LauncherRunning || updaterRunning {
+			// Launcher or official updater handoff in progress — wait patiently!
 			g.exitConfirmTicks = 0
 			g.mu.Unlock()
 			return "launcher-handoff"
@@ -424,9 +491,10 @@ func (g *Guardian) processSnapshotTick(
 			return "waiting-exit-confirm"
 		}
 
-		// Confirmed: both leigod.exe and leigod_launcher.exe have stayed gone for ~4s.
+		// Confirmed: leigod.exe, leigod_launcher.exe, and updater.exe have stayed gone for ~4s.
 		g.wasLeigodRunning = false
 		g.exitConfirmTicks = 0
+		g.idleWithoutLeigodTicks = 0
 		g.mu.Unlock()
 
 		_ = winplatform.TerminateSdkOnly()
@@ -437,11 +505,14 @@ func (g *Guardian) processSnapshotTick(
 			_, _ = g.StopLeigodAndPauseNow(pCtx, "leigod-exit", false)
 			cancel()
 		}
+		_ = g.maybeAutoExitOnDemand(cfg, "leigod-exit")
 		return "confirmed-exit-paused"
 	}
 
 	// leigod.exe IS running -> cancel any pending exit confirmation!
 	g.wasLeigodRunning = true
+	g.hasGuardedSession = true
+	g.idleWithoutLeigodTicks = 0
 	g.exitConfirmTicks = 0
 
 	// Reset window tracking whenever MainPID changes (e.g. bootstrapper PID -> real client PID).
@@ -472,6 +543,7 @@ func (g *Guardian) processSnapshotTick(
 			pCtx, cancel := context.WithTimeout(context.Background(), 4500*time.Millisecond)
 			_, _ = g.StopLeigodAndPauseNow(pCtx, "window-x-close", true)
 			cancel()
+			_ = g.maybeAutoExitOnDemand(cfg, "window-x-close")
 			return "window-x-close-triggered"
 		}
 	}
@@ -540,6 +612,7 @@ func (g *Guardian) processSnapshotTick(
 		pCtx, cancel := context.WithTimeout(context.Background(), 4500*time.Millisecond)
 		_, _ = g.StopLeigodAndPauseNow(pCtx, "game-exit-countdown", true)
 		cancel()
+		_ = g.maybeAutoExitOnDemand(cfg, "game-exit-countdown")
 		return "countdown-expired-paused"
 	}
 
@@ -563,6 +636,13 @@ func PerformElevatedInstall(store *config.Store, customLeigodDir string) error {
 	}
 	_, _ = store.SaveConfig(cfg)
 
+	// Terminate any prior running background daemon before replacing binary or switching run mode.
+	if ep, epErr := store.LoadDaemonEndpoint(); epErr == nil && ep.PID > 0 && ep.PID != os.Getpid() {
+		_ = winplatform.TerminateProcessByPID(ep.PID)
+		store.RemoveDaemonEndpoint()
+		time.Sleep(300 * time.Millisecond)
+	}
+
 	srcExe, err := os.Executable()
 	if err != nil {
 		return err
@@ -575,26 +655,42 @@ func PerformElevatedInstall(store *config.Store, customLeigodDir string) error {
 	}
 
 	guard := NewGuardian(store, false)
+	leigodDir, _, _ := guard.ResolveLeigodDir(&cfg)
 	_ = guard.EnsureCleanOfficialAsar()
 	_, _ = guard.ResolveEffectiveToken()
 
-	if err := winplatform.InstallScheduledTask(dstExe); err != nil {
+	if err := winplatform.InstallScheduledTask(dstExe, leigodDir, cfg.RunMode); err != nil {
 		return err
 	}
-	if err := winplatform.StartScheduledTask(); err != nil {
-		return err
+	if cfg.RunMode == config.RunModeAlwaysOn {
+		if err := winplatform.StartScheduledTask(); err != nil {
+			return err
+		}
+		store.AppendLog("已完成零侵入常驻守护安装与开机无感自启注册")
+		return nil
 	}
-	store.AppendLog("已完成零侵入永久守护安装与开机无感自启注册")
+
+	if leigodRunning, _ := winplatform.IsLeigodRunning(); leigodRunning {
+		if err := winplatform.StartScheduledTask(); err != nil {
+			return err
+		}
+		store.AppendLog("已完成随雷神按需启停守护安装（检测到雷神正在运行，已同步唤醒守护）")
+	} else {
+		store.AppendLog("已完成随雷神按需启停守护安装（平时 0 后台进程，打开雷神自动启动，关雷神自动退出）")
+	}
 	return nil
 }
 
 // PerformElevatedUninstall stops daemon, deletes Scheduled Task, and restores app.asar if ever modified.
 func PerformElevatedUninstall(store *config.Store) error {
+	if ep, epErr := store.LoadDaemonEndpoint(); epErr == nil && ep.PID > 0 && ep.PID != os.Getpid() {
+		_ = winplatform.TerminateProcessByPID(ep.PID)
+	}
 	_ = winplatform.UninstallScheduledTask()
 	guard := NewGuardian(store, false)
 	_ = guard.EnsureCleanOfficialAsar()
 	store.RemoveDaemonEndpoint()
-	store.AppendLog("已卸载开机自启计划任务并停止后台守护")
+	store.AppendLog("已卸载守护计划任务并停止后台进程")
 	return nil
 }
 

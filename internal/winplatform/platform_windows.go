@@ -79,6 +79,7 @@ var (
 	procProcess32FirstW              = modKernel32.NewProc("Process32FirstW")
 	procProcess32NextW               = modKernel32.NewProc("Process32NextW")
 	procQueryFullProcessImageNameW   = modKernel32.NewProc("QueryFullProcessImageNameW")
+	procGetFinalPathNameByHandleW    = modKernel32.NewProc("GetFinalPathNameByHandleW")
 
 	procRegisterClassExW           = modUser32.NewProc("RegisterClassExW")
 	procCreateWindowExW            = modUser32.NewProc("CreateWindowExW")
@@ -558,6 +559,14 @@ func TerminateSdkOnly() error {
 	return nil
 }
 
+func TerminateProcessByPID(pid int) error {
+	if pid <= 0 {
+		return nil
+	}
+	_, _ = runHiddenCmd("taskkill", "/PID", fmt.Sprintf("%d", pid), "/F")
+	return nil
+}
+
 func LaunchLeigodClient(leigodDir string) error {
 	launcher := filepath.Join(leigodDir, "leigod_launcher.exe")
 	if _, err := os.Stat(launcher); err != nil {
@@ -707,26 +716,109 @@ func encodeUTF16LEWithBOM(s string) []byte {
 	return out
 }
 
-func InstallScheduledTask(daemonExePath string) error {
+// resolveCanonicalWinPath returns the exact NTFS on-disk casing of path (matching Windows Security Event 4688 NewProcessName).
+func resolveCanonicalWinPath(p string) string {
+	cleaned := filepath.Clean(p)
+	f, err := os.Open(cleaned)
+	if err != nil {
+		return cleaned
+	}
+	defer f.Close()
+
+	buf := make([]uint16, 1024)
+	n, _, _ := procGetFinalPathNameByHandleW.Call(
+		f.Fd(),
+		uintptr(unsafe.Pointer(&buf[0])),
+		uintptr(len(buf)),
+		0,
+	)
+	if n == 0 || int(n) >= len(buf) {
+		return cleaned
+	}
+	resolved := syscall.UTF16ToString(buf[:n])
+	resolved = strings.TrimPrefix(resolved, `\\?\`)
+	if resolved == "" {
+		return cleaned
+	}
+	return resolved
+}
+
+func buildProcessCreationEventTriggerXML(leigodDir string) string {
+	var targetPaths []string
+	seen := make(map[string]bool, 8)
+	addCandidate := func(p string) {
+		p = strings.TrimSpace(p)
+		if p == "" || seen[p] {
+			return
+		}
+		seen[p] = true
+		targetPaths = append(targetPaths, p)
+	}
+
+	if strings.TrimSpace(leigodDir) != "" {
+		for _, exe := range []string{"leigod_launcher.exe", "leigod.exe"} {
+			raw := filepath.Join(leigodDir, exe)
+			canon := resolveCanonicalWinPath(raw)
+			addCandidate(canon)
+			addCandidate(filepath.Clean(raw))
+			if len(canon) >= 2 && canon[1] == ':' {
+				lowerDrive := strings.ToLower(canon[:1]) + canon[1:]
+				addCandidate(lowerDrive)
+			}
+		}
+	}
+
+	if len(targetPaths) == 0 {
+		addCandidate(`C:\Program Files (x86)\LeiGod_Acc\leigod_launcher.exe`)
+		addCandidate(`C:\Program Files (x86)\LeiGod_Acc\leigod.exe`)
+	}
+
+	conds := make([]string, 0, len(targetPaths))
+	for _, p := range targetPaths {
+		conds = append(conds, fmt.Sprintf("Data[@Name='NewProcessName']='%s'", xmlEscape(p)))
+	}
+	queryXML := fmt.Sprintf(
+		`<QueryList><Query Id="0" Path="Security"><Select Path="Security">*[System[Provider[@Name='Microsoft-Windows-Security-Auditing'] and EventID=4688]] and *[EventData[%s]]</Select></Query></QueryList>`,
+		strings.Join(conds, " or "),
+	)
+	return fmt.Sprintf(`    <EventTrigger>
+      <Enabled>true</Enabled>
+      <Subscription>%s</Subscription>
+    </EventTrigger>`, xmlEscape(queryXML))
+}
+
+func InstallScheduledTask(daemonExePath string, leigodDir string, runMode string) error {
 	curUser, err := user.Current()
 	userIdTag := ""
 	if err == nil && curUser.Username != "" {
 		userIdTag = fmt.Sprintf("<UserId>%s</UserId>", xmlEscape(curUser.Username))
 	}
 
+	var triggerXML string
+	if runMode == "always_on" {
+		triggerXML = fmt.Sprintf(`    <LogonTrigger>
+      <Enabled>true</Enabled>
+      %s
+    </LogonTrigger>`, userIdTag)
+	} else {
+		// Enable Windows Security Event 4688 (Process Creation) success auditing using locale-independent subcategory GUID.
+		if out, aErr := runHiddenCmd("auditpol.exe", "/set", "/subcategory:{0CCE922B-69AE-11D9-BED3-505054503030}", "/success:enable"); aErr != nil {
+			return fmt.Errorf("启用系统进程创建事件监听失败: %v (%s)", aErr, out)
+		}
+		triggerXML = buildProcessCreationEventTriggerXML(leigodDir)
+	}
+
 	taskXML := fmt.Sprintf(`<?xml version="1.0" encoding="UTF-16"?>
 <Task version="1.2" xmlns="http://schemas.microsoft.com/windows/2004/02/mit/task">
   <RegistrationInfo>
-    <Description>雷神加速器自动停止加速与暂停时长无感守护服务（随更新自愈 + 关机防漏时长）</Description>
+    <Description>雷神加速器自动停止加速与暂停时长无感守护服务（随雷神按需启停 + 免疫官方更新 + 关机防漏时长）</Description>
   </RegistrationInfo>
   <Triggers>
-    <LogonTrigger>
-      <Enabled>true</Enabled>
-      %s
-    </LogonTrigger>
+%s
   </Triggers>
   <Principals>
     <Principal id="Author">
+      %s
       <LogonType>InteractiveToken</LogonType>
       <RunLevel>HighestAvailable</RunLevel>
     </Principal>
@@ -751,7 +843,7 @@ func InstallScheduledTask(daemonExePath string) error {
       <WorkingDirectory>%s</WorkingDirectory>
     </Exec>
   </Actions>
-</Task>`, userIdTag, xmlEscape(daemonExePath), xmlEscape(filepath.Dir(daemonExePath)))
+</Task>`, triggerXML, userIdTag, xmlEscape(daemonExePath), xmlEscape(filepath.Dir(daemonExePath)))
 
 	tmpXML, err := os.CreateTemp("", "leigod-autopause-task-*.xml")
 	if err != nil {

@@ -16,7 +16,7 @@ func TestStoreConfigAndLevelDBFallback(t *testing.T) {
 	if err != nil {
 		t.Fatalf("LoadConfig default: %v", err)
 	}
-	if cfg.CloseAction != CloseActionExitAndPause || !cfg.GameMonitorEnabled || cfg.GracePeriodSeconds != DefaultGraceSeconds {
+	if cfg.RunMode != RunModeOnDemand || cfg.CloseAction != CloseActionExitAndPause || !cfg.GameMonitorEnabled || cfg.GracePeriodSeconds != DefaultGraceSeconds {
 		t.Fatalf("unexpected default config: %+v", cfg)
 	}
 

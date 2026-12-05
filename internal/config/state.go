@@ -25,6 +25,9 @@ const (
 	CloseActionExitAndPause  = "exit_and_pause"
 	CloseActionQuitOnlyPause = "quit_only_pause"
 
+	RunModeOnDemand = "on_demand"
+	RunModeAlwaysOn = "always_on"
+
 	DefaultGraceSeconds = 600
 	MinGraceSeconds     = 30
 	MaxGraceSeconds     = 3600
@@ -36,6 +39,7 @@ var DefaultExcludedGameIDs = []int{109, 437, 1544, 274, 1921, 1342, 860, 2529}
 
 type Config struct {
 	LeigodDir           string            `json:"leigod_dir"`
+	RunMode             string            `json:"run_mode"`
 	CloseAction         string            `json:"close_action"`
 	GameMonitorEnabled  bool              `json:"game_monitor_enabled"`
 	GracePeriodSeconds  int               `json:"grace_period_seconds"`
@@ -87,6 +91,7 @@ func DefaultConfig() Config {
 	excluded := make([]int, len(DefaultExcludedGameIDs))
 	copy(excluded, DefaultExcludedGameIDs)
 	return Config{
+		RunMode:             RunModeOnDemand,
 		CloseAction:         CloseActionExitAndPause,
 		GameMonitorEnabled:  true,
 		GracePeriodSeconds:  DefaultGraceSeconds,
@@ -97,6 +102,9 @@ func DefaultConfig() Config {
 }
 
 func NormalizeConfig(cfg Config) Config {
+	if cfg.RunMode != RunModeOnDemand && cfg.RunMode != RunModeAlwaysOn {
+		cfg.RunMode = RunModeOnDemand
+	}
 	if cfg.CloseAction != CloseActionExitAndPause && cfg.CloseAction != CloseActionQuitOnlyPause {
 		cfg.CloseAction = CloseActionExitAndPause
 	}

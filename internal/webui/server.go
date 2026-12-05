@@ -71,6 +71,7 @@ func NewServer(guardian *daemon.Guardian, fixedSecret string) (*Server, error) {
 	mux.HandleFunc("/api/save-token", s.requireAuth(s.handleSaveToken))
 	mux.HandleFunc("/api/logs", s.requireAuth(s.handleLogs))
 	mux.HandleFunc("/api/uninstall", s.requireAuth(s.handleUninstall))
+	mux.HandleFunc("/api/ui-close", s.requireAuth(s.handleUIClose))
 
 	s.httpSrv = &http.Server{
 		Handler:           mux,
@@ -137,6 +138,7 @@ func (s *Server) handlePing(w http.ResponseWriter, _ *http.Request) {
 }
 
 func (s *Server) handleStatus(w http.ResponseWriter, _ *http.Request) {
+	s.guardian.TouchUIClient()
 	snap := s.guardian.Snapshot()
 	// Check if a background daemon is alive when UI is running in temporary standalone mode
 	if !snap.DaemonRunning {
@@ -161,6 +163,7 @@ func (s *Server) handleSaveConfig(w http.ResponseWriter, r *http.Request) {
 	}
 	var req struct {
 		LeigodDir           string `json:"leigod_dir"`
+		RunMode             string `json:"run_mode"`
 		CloseAction         string `json:"close_action"`
 		GameMonitorEnabled  bool   `json:"game_monitor_enabled"`
 		GracePeriodSeconds  int    `json:"grace_period_seconds"`
@@ -172,6 +175,8 @@ func (s *Server) handleSaveConfig(w http.ResponseWriter, r *http.Request) {
 	}
 
 	cur, _ := s.guardian.Store().LoadConfig()
+	prevRunMode := cur.RunMode
+	prevDir := cur.LeigodDir
 	if strings.TrimSpace(req.LeigodDir) != "" {
 		root, _, ok := locator.ValidateLeigodDir(req.LeigodDir)
 		if !ok {
@@ -183,6 +188,9 @@ func (s *Server) handleSaveConfig(w http.ResponseWriter, r *http.Request) {
 		}
 		cur.LeigodDir = root
 	}
+	if req.RunMode != "" {
+		cur.RunMode = req.RunMode
+	}
 	cur.CloseAction = req.CloseAction
 	cur.GameMonitorEnabled = req.GameMonitorEnabled
 	cur.GracePeriodSeconds = req.GracePeriodSeconds
@@ -193,6 +201,25 @@ func (s *Server) handleSaveConfig(w http.ResponseWriter, r *http.Request) {
 		writeJSON(w, http.StatusInternalServerError, map[string]any{"ok": false, "error": "保存配置失败: " + err.Error()})
 		return
 	}
+
+	if winplatform.IsScheduledTaskInstalled() && (prevRunMode != saved.RunMode || !strings.EqualFold(prevDir, saved.LeigodDir)) {
+		if winplatform.IsProcessElevated() {
+			if iErr := daemon.PerformElevatedInstall(s.guardian.Store(), saved.LeigodDir); iErr != nil {
+				writeJSON(w, http.StatusInternalServerError, map[string]any{"ok": false, "error": "更新系统触发任务失败: " + iErr.Error()})
+				return
+			}
+		} else {
+			args := []string{"--elevated-install"}
+			if saved.LeigodDir != "" {
+				args = append(args, "--leigod-dir", saved.LeigodDir)
+			}
+			if iErr := winplatform.RunElevatedSelf(args); iErr != nil {
+				writeJSON(w, http.StatusInternalServerError, map[string]any{"ok": false, "error": "更新系统触发任务失败: " + iErr.Error()})
+				return
+			}
+		}
+	}
+
 	s.guardian.Store().AppendLog("已在管理面板更新守护配置")
 	writeJSON(w, http.StatusOK, map[string]any{"ok": true, "config": saved})
 }
@@ -223,11 +250,15 @@ func (s *Server) handleInstall(w http.ResponseWriter, r *http.Request) {
 		}
 	}
 
-	// Wait briefly for scheduled task daemon to write daemon.json
-	time.Sleep(800 * time.Millisecond)
+	time.Sleep(600 * time.Millisecond)
+	cfg, _ := s.guardian.Store().LoadConfig()
+	msg := "已成功启用随雷神按需启停守护（平时 0 后台进程，打开雷神自动启动，关闭雷神自动退出）"
+	if cfg.RunMode == config.RunModeAlwaysOn {
+		msg = "已成功启用零侵入开机常驻守护服务（兼容官方完整性校验，零闪退风险）"
+	}
 	writeJSON(w, http.StatusOK, map[string]any{
 		"ok":      true,
-		"message": "已成功启用零侵入永久守护服务并开启开机无感自启（兼容官方完整性校验，零闪退风险）",
+		"message": msg,
 	})
 }
 
@@ -319,6 +350,17 @@ func (s *Server) handleUninstall(w http.ResponseWriter, r *http.Request) {
 		time.Sleep(500 * time.Millisecond)
 		s.guardian.RequestDaemonStop()
 	}()
+}
+
+func (s *Server) handleUIClose(w http.ResponseWriter, _ *http.Request) {
+	writeJSON(w, http.StatusOK, map[string]any{"ok": true})
+	// Only stop temporary standalone panel servers; an active --daemon manages its own lifecycle!
+	if !s.guardian.Snapshot().DaemonRunning {
+		go func() {
+			time.Sleep(250 * time.Millisecond)
+			s.guardian.RequestDaemonStop()
+		}()
+	}
 }
 
 // CheckDaemonAlive pings an existing daemon endpoint over localhost.

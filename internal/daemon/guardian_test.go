@@ -77,4 +77,66 @@ func TestLauncherHandoffNeverFalseKillsAndCloseToTrayTriggers(t *testing.T) {
 	if res != "window-x-close-triggered" {
 		t.Fatalf("expected window-x-close-triggered on tick %d, got %s", HiddenTrayConfirmTicks, res)
 	}
+	// Default RunMode is on_demand -> daemon ShutdownChan must be closed after X-close!
+	select {
+	case <-guard.ShutdownChan():
+	default:
+		t.Fatalf("expected on_demand daemon to request auto-exit after window-x-close")
+	}
+}
+
+func TestOnDemandWaitsForUpdaterAndAlwaysOnStaysAlive(t *testing.T) {
+	store := config.NewStore(t.TempDir())
+	cfg := config.DefaultConfig()
+	guard := NewGuardian(store, true)
+	emptyLog := &llog.ParsedLogState{}
+
+	// 1. Cold start while official updater.exe is running must NOT count toward idle exit
+	for i := 0; i < StartupIdleMaxTicks+10; i++ {
+		res := guard.processSnapshotTick(&cfg, winplatform.LeigodProcessSnapshot{
+			Running:          false,
+			RunningProcesses: map[string]bool{"updater.exe": true},
+		}, emptyLog)
+		if res != "idle-waiting-launcher" {
+			t.Fatalf("updater wait tick %d got %s", i, res)
+		}
+	}
+
+	// 2. If nothing ever starts for StartupIdleMaxTicks, on_demand exits cleanly
+	for i := 1; i < StartupIdleMaxTicks; i++ {
+		res := guard.processSnapshotTick(&cfg, winplatform.LeigodProcessSnapshot{}, emptyLog)
+		if res != "idle" {
+			t.Fatalf("idle tick %d got %s", i, res)
+		}
+	}
+	res := guard.processSnapshotTick(&cfg, winplatform.LeigodProcessSnapshot{}, emptyLog)
+	if res != "on-demand-idle-exit" {
+		t.Fatalf("expected on-demand-idle-exit, got %s", res)
+	}
+
+	// 3. In always_on mode, closing Leigod keeps daemon alive
+	alwaysGuard := NewGuardian(store, true)
+	cfg.RunMode = config.RunModeAlwaysOn
+	for i := 0; i < MinStableVisibleTicks+1; i++ {
+		alwaysGuard.processSnapshotTick(&cfg, winplatform.LeigodProcessSnapshot{
+			Running:              true,
+			MainPID:              9001,
+			HasVisibleMainWindow: true,
+		}, emptyLog)
+	}
+	for i := 0; i < HiddenTrayConfirmTicks; i++ {
+		res = alwaysGuard.processSnapshotTick(&cfg, winplatform.LeigodProcessSnapshot{
+			Running:              true,
+			MainPID:              9001,
+			HasVisibleMainWindow: false,
+		}, emptyLog)
+	}
+	if res != "window-x-close-triggered" {
+		t.Fatalf("always_on expected window-x-close-triggered, got %s", res)
+	}
+	select {
+	case <-alwaysGuard.ShutdownChan():
+		t.Fatalf("always_on mode should NOT auto-exit on Leigod close")
+	default:
+	}
 }

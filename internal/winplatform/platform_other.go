@@ -64,6 +64,10 @@ func TerminateSdkOnly() error {
 	return nil
 }
 
+func TerminateProcessByPID(_ int) error {
+	return nil
+}
+
 func LaunchLeigodClient(_ string) error {
 	return fmt.Errorf("launching Windows LeiGod client requires Windows OS (current=%s)", runtime.GOOS)
 }
@@ -77,7 +81,7 @@ func FindLeigodInstallDir() string {
 	return ""
 }
 
-func InstallScheduledTask(_ string) error { return nil }
+func InstallScheduledTask(_, _, _ string) error { return nil }
 func StartScheduledTask() error           { return nil }
 func UninstallScheduledTask() error       { return nil }
 func IsScheduledTaskInstalled() bool      { return false }
