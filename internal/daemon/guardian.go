@@ -21,7 +21,9 @@ import (
 
 const (
 	WatchInterval             = 800 * time.Millisecond
-	HiddenTrayConfirmTicks    = 2
+	MinStableVisibleTicks     = 4 // ~3.2s continuous visible window on same PID before arming × close-to-tray
+	HiddenTrayConfirmTicks    = 3 // ~2.4s hidden on same PID without launcher running
+	ProcessExitConfirmTicks   = 5 // ~4.0s with neither leigod.exe nor leigod_launcher.exe running
 	RecentCleanPauseWindowSec = 10
 )
 
@@ -56,8 +58,10 @@ type Guardian struct {
 
 	mu                   sync.Mutex
 	wasLeigodRunning     bool
-	hadVisibleMainWindow bool
+	trackedMainPID       uint32
+	visibleStableTicks   int
 	hiddenWindowTicks    int
+	exitConfirmTicks     int
 	monitorState         string
 	graceDeadlineUnix    int64
 	lastGuardAction      string
@@ -355,16 +359,28 @@ func (g *Guardian) watchTick() {
 		return
 	}
 	procSnap := winplatform.InspectLeigodState()
+	g.processSnapshotTick(&cfg, procSnap, nil)
+}
+
+// processSnapshotTick advances the guardian state machine given a process/window snapshot.
+// Extracted so unit tests can deterministically replay launcher handoffs and close-to-tray transitions.
+func (g *Guardian) processSnapshotTick(
+	cfg *config.Config,
+	procSnap winplatform.LeigodProcessSnapshot,
+	overrideLog *llog.ParsedLogState,
+) string {
 	if procSnap.ExeDir != "" && cfg.LeigodDir != procSnap.ExeDir {
 		if root, _, ok := locator.ValidateLeigodDir(procSnap.ExeDir); ok {
 			cfg.LeigodDir = root
-			_, _ = g.store.SaveConfig(cfg)
+			_, _ = g.store.SaveConfig(*cfg)
 		}
 	}
-	leigodDir, _, hasDir := g.ResolveLeigodDir(&cfg)
+	leigodDir, _, hasDir := g.ResolveLeigodDir(cfg)
 
 	var logState llog.ParsedLogState
-	if hasDir {
+	if overrideLog != nil {
+		logState = *overrideLog
+	} else if hasDir {
 		logState = llog.ScanLeigodLogs(leigodDir)
 		if logState.LatestToken != "" {
 			rt, _ := g.store.LoadRuntimeState()
@@ -378,44 +394,75 @@ func (g *Guardian) watchTick() {
 	}
 
 	g.mu.Lock()
-	wasRunning := g.wasLeigodRunning
-	hadWin := g.hadVisibleMainWindow
 
+	// Case 1: leigod.exe is NOT currently running.
+	// IMPORTANT: Never kill anything immediately! During Leigod startup/hot-update,
+	// bootstrapper leigod.exe exits while leigod_launcher.exe spawns the real leigod.exe + leishenSdk.exe.
 	if !procSnap.Running {
-		g.wasLeigodRunning = false
-		g.hadVisibleMainWindow = false
+		g.trackedMainPID = 0
+		g.visibleStableTicks = 0
 		g.hiddenWindowTicks = 0
 		g.monitorState = "idle"
 		g.graceDeadlineUnix = 0
+
+		if !g.wasLeigodRunning {
+			g.exitConfirmTicks = 0
+			g.mu.Unlock()
+			return "idle"
+		}
+
+		if procSnap.LauncherRunning {
+			// Launcher handoff in progress — wait patiently!
+			g.exitConfirmTicks = 0
+			g.mu.Unlock()
+			return "launcher-handoff"
+		}
+
+		g.exitConfirmTicks++
+		if g.exitConfirmTicks < ProcessExitConfirmTicks {
+			g.mu.Unlock()
+			return "waiting-exit-confirm"
+		}
+
+		// Confirmed: both leigod.exe and leigod_launcher.exe have stayed gone for ~4s.
+		g.wasLeigodRunning = false
+		g.exitConfirmTicks = 0
 		g.mu.Unlock()
 
-		// Case 1: leigod.exe just exited (e.g. user exited via tray or direct close)
-		if wasRunning {
-			_ = winplatform.TerminateLeigodProcesses() // clean up residual leishenSdk.exe
-			rt, rErr := g.store.LoadRuntimeState()
-			nowUnix := time.Now().Unix()
-			if rErr == nil && (nowUnix-rt.LastPauseUnix > RecentCleanPauseWindowSec) && !logState.LastManualPauseHit {
-				pCtx, cancel := context.WithTimeout(context.Background(), 4500*time.Millisecond)
-				_, _ = g.StopLeigodAndPauseNow(pCtx, "leigod-exit", false)
-				cancel()
-			}
+		_ = winplatform.TerminateSdkOnly()
+		rt, rErr := g.store.LoadRuntimeState()
+		nowUnix := time.Now().Unix()
+		if rErr == nil && (nowUnix-rt.LastPauseUnix > RecentCleanPauseWindowSec) && !logState.LastManualPauseHit {
+			pCtx, cancel := context.WithTimeout(context.Background(), 4500*time.Millisecond)
+			_, _ = g.StopLeigodAndPauseNow(pCtx, "leigod-exit", false)
+			cancel()
 		}
-		return
+		return "confirmed-exit-paused"
 	}
 
+	// leigod.exe IS running -> cancel any pending exit confirmation!
 	g.wasLeigodRunning = true
+	g.exitConfirmTicks = 0
 
-	// Case 2: Track Leigod main window visibility -> intercept clicking × (hide-to-tray)!
-	// Note: Minimizing via '_' keeps HasVisibleMainWindow == true (via GetWindowPlacement),
-	// whereas clicking '×' hides the window to tray (HasVisibleMainWindow becomes false).
-	if procSnap.HasVisibleMainWindow {
-		g.hadVisibleMainWindow = true
+	// Reset window tracking whenever MainPID changes (e.g. bootstrapper PID -> real client PID).
+	if procSnap.MainPID != 0 && procSnap.MainPID != g.trackedMainPID {
+		g.trackedMainPID = procSnap.MainPID
+		g.visibleStableTicks = 0
 		g.hiddenWindowTicks = 0
-	} else if hadWin && cfg.CloseAction == config.CloseActionExitAndPause {
+	}
+
+	// Case 2: Track Leigod main window visibility on the SAME stable PID -> intercept clicking × (hide-to-tray)!
+	if procSnap.HasVisibleMainWindow {
+		g.visibleStableTicks++
+		g.hiddenWindowTicks = 0
+	} else if g.visibleStableTicks >= MinStableVisibleTicks &&
+		!procSnap.LauncherRunning &&
+		cfg.CloseAction == config.CloseActionExitAndPause {
 		g.hiddenWindowTicks++
 		if g.hiddenWindowTicks >= HiddenTrayConfirmTicks {
 			g.wasLeigodRunning = false
-			g.hadVisibleMainWindow = false
+			g.trackedMainPID = 0
+			g.visibleStableTicks = 0
 			g.hiddenWindowTicks = 0
 			g.monitorState = "idle"
 			g.graceDeadlineUnix = 0
@@ -425,7 +472,7 @@ func (g *Guardian) watchTick() {
 			pCtx, cancel := context.WithTimeout(context.Background(), 4500*time.Millisecond)
 			_, _ = g.StopLeigodAndPauseNow(pCtx, "window-x-close", true)
 			cancel()
-			return
+			return "window-x-close-triggered"
 		}
 	}
 
@@ -434,16 +481,15 @@ func (g *Guardian) watchTick() {
 		g.monitorState = "idle"
 		g.graceDeadlineUnix = 0
 		g.mu.Unlock()
-		return
+		return "running-idle"
 	}
 
-	// Check if excluded platform ID
 	for _, exID := range cfg.ExcludedGameIDs {
 		if logState.CurrentGameID == exID {
 			g.monitorState = "idle"
 			g.graceDeadlineUnix = 0
 			g.mu.Unlock()
-			return
+			return "excluded-platform"
 		}
 	}
 
@@ -457,11 +503,10 @@ func (g *Guardian) watchTick() {
 			}
 		}
 	}
-	// If neither Steam game nor known process rule exists for this game_id, do not false-pause!
 	if len(targetExes) == 0 && !procSnap.HasSteamGameRunning && g.monitorState != "counting" {
 		g.monitorState = "unmapped"
 		g.mu.Unlock()
-		return
+		return "unmapped-game"
 	}
 
 	nowUnix := time.Now().Unix()
@@ -469,10 +514,9 @@ func (g *Guardian) watchTick() {
 		g.monitorState = "active"
 		g.graceDeadlineUnix = 0
 		g.mu.Unlock()
-		return
+		return "monitoring-active"
 	}
 
-	// Game is not running while acceleration is active -> start or advance grace countdown!
 	if g.graceDeadlineUnix == 0 {
 		g.monitorState = "counting"
 		g.graceDeadlineUnix = nowUnix + int64(cfg.GracePeriodSeconds)
@@ -480,12 +524,13 @@ func (g *Guardian) watchTick() {
 		g.store.AppendLog(fmt.Sprintf("未检测到目标游戏运行 (%s)，进入 %d 秒自动停加速+暂停倒计时",
 			firstNonEmpty(logState.CurrentGameName, fmt.Sprintf("game_id=%d", logState.CurrentGameID)),
 			cfg.GracePeriodSeconds))
-		return
+		return "countdown-started"
 	}
 
 	if nowUnix >= g.graceDeadlineUnix {
 		g.wasLeigodRunning = false
-		g.hadVisibleMainWindow = false
+		g.trackedMainPID = 0
+		g.visibleStableTicks = 0
 		g.hiddenWindowTicks = 0
 		g.monitorState = "idle"
 		g.graceDeadlineUnix = 0
@@ -495,10 +540,11 @@ func (g *Guardian) watchTick() {
 		pCtx, cancel := context.WithTimeout(context.Background(), 4500*time.Millisecond)
 		_, _ = g.StopLeigodAndPauseNow(pCtx, "game-exit-countdown", true)
 		cancel()
-		return
+		return "countdown-expired-paused"
 	}
 
 	g.mu.Unlock()
+	return "counting"
 }
 
 // PerformElevatedInstall deploys LeigodAutoPause.exe to %LOCALAPPDATA%\LeigodAutoPause,

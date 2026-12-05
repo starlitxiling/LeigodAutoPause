@@ -38,6 +38,8 @@ func InstallShutdownInterceptor(_ func(reason string)) error {
 
 type LeigodProcessSnapshot struct {
 	Running              bool
+	LauncherRunning      bool
+	MainPID              uint32
 	ExeDir               string
 	HasVisibleMainWindow bool
 	RunningProcesses     map[string]bool
@@ -55,6 +57,10 @@ func IsLeigodRunning() (bool, string) {
 }
 
 func TerminateLeigodProcesses() error {
+	return nil
+}
+
+func TerminateSdkOnly() error {
 	return nil
 }
 

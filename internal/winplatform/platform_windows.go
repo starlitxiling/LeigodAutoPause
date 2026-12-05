@@ -45,6 +45,8 @@ const (
 
 type LeigodProcessSnapshot struct {
 	Running              bool
+	LauncherRunning      bool
+	MainPID              uint32
 	ExeDir               string
 	HasVisibleMainWindow bool
 	RunningProcesses     map[string]bool
@@ -467,6 +469,9 @@ func InspectLeigodState() LeigodProcessSnapshot {
 		switch exeName {
 		case "leigod.exe":
 			out.Running = true
+			if out.MainPID == 0 {
+				out.MainPID = entry.ProcessID
+			}
 			leigodPIDs[entry.ProcessID] = true
 			if out.ExeDir == "" {
 				if img := queryProcessImagePath(entry.ProcessID); img != "" {
@@ -476,6 +481,7 @@ func InspectLeigodState() LeigodProcessSnapshot {
 				}
 			}
 		case "leigod_launcher.exe":
+			out.LauncherRunning = true
 			if out.ExeDir == "" {
 				if img := queryProcessImagePath(entry.ProcessID); img != "" {
 					if root, _, ok := locator.ValidateLeigodDir(img); ok {
@@ -526,6 +532,16 @@ func TerminateLeigodProcesses() error {
 		}
 		_ = cmd.Run()
 	}
+	return nil
+}
+
+func TerminateSdkOnly() error {
+	cmd := exec.Command("taskkill", "/IM", "leishenSdk.exe", "/F")
+	cmd.SysProcAttr = &syscall.SysProcAttr{
+		HideWindow:    true,
+		CreationFlags: createNoWindowFlag,
+	}
+	_ = cmd.Run()
 	return nil
 }
 

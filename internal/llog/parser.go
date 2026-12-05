@@ -17,6 +17,7 @@ const maxLogTailBytes = 768 * 1024
 var (
 	urlTokenRe  = regexp.MustCompile(`account_token=([A-Za-z0-9_\-]{18,96})`)
 	jsonTokenRe = regexp.MustCompile(`"account_token"\s*:\s*"([A-Za-z0-9_\-]{18,96})"`)
+	linePidRe   = regexp.MustCompile(`^\[(\d+)\]\[`)
 )
 
 // CommunityGameProcesses maps Leigod game_id to known game executable names.
@@ -172,8 +173,23 @@ func parseMainLogTail(data []byte, out *ParsedLogState) {
 	out.LatestToken = extractLastToken(data)
 
 	lines := bytes.Split(bytes.ReplaceAll(data, []byte("\r\n"), []byte("\n")), []byte("\n"))
+	// Identify the latest Leigod process PID in main-*.log so state from an earlier closed session
+	// does not leak into the newly launched session.
+	latestPID := ""
+	for i := len(lines) - 1; i >= 0; i-- {
+		if m := linePidRe.FindSubmatch(lines[i]); len(m) >= 2 {
+			latestPID = string(m[1])
+			break
+		}
+	}
+
 	for _, rawLine := range lines {
 		line := string(rawLine)
+		if latestPID != "" {
+			if m := linePidRe.FindStringSubmatch(line); len(m) >= 2 && m[1] != latestPID {
+				continue
+			}
+		}
 		if idx := strings.Index(line, "notify [accelerating-status-change] "); idx >= 0 {
 			jsonPart := strings.TrimSpace(line[idx+len("notify [accelerating-status-change] "):])
 			var ev accStatusChangePayload
