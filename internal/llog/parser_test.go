@@ -40,7 +40,26 @@ func TestScanLeigodLogs(t *testing.T) {
 	_ = os.WriteFile(filepath.Join(llogsDir, "main-2026-12-5.log"), []byte(sampleStopped), 0o644)
 
 	st2 := ScanLeigodLogs(root)
-	if st2.IsAccelerating || !st2.LastManualPauseHit {
+	if st2.IsAccelerating || !st2.LastManualPauseHit || st2.DurationState != DurationStatePaused {
 		t.Fatalf("expected stopped & manual pause hit, got %+v", st2)
+	}
+
+	// Simulate clicking "开启时长" (recover-user-time) WITHOUT accelerating any game!
+	sampleRecovered := sampleStopped +
+		"[21236][2026-12-05 15:48:04.109] [info]  ipc handle recover-user-time with [{}]\n"
+	_ = os.WriteFile(filepath.Join(llogsDir, "main-2026-12-5.log"), []byte(sampleRecovered), 0o644)
+
+	st3 := ScanLeigodLogs(root)
+	if st3.IsAccelerating || st3.DurationState != DurationStateActive || st3.LastManualPauseHit {
+		t.Fatalf("expected DurationStateActive after recover-user-time, got %+v", st3)
+	}
+
+	// Test datacenter game_path_valid.json lookup
+	dcDir := filepath.Join(root, "resources", "leishenSdk", "datacenter")
+	_ = os.MkdirAll(dcDir, 0o755)
+	_ = os.WriteFile(filepath.Join(dcDir, "game_path_valid.json"), []byte(`[{"parent_game_id":4847,"game_id":264,"info":{"reg_relativepath":"Binaries\\Win64\\bf3.exe"}}]`), 0o644)
+	bfProcs := ResolveProcessesForGame(264, nil, root)
+	if len(bfProcs) != 1 || bfProcs[0] != "bf3.exe" {
+		t.Fatalf("expected bf3.exe from game_path_valid.json, got %+v", bfProcs)
 	}
 }

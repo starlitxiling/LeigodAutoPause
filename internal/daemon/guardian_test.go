@@ -140,3 +140,62 @@ func TestOnDemandWaitsForUpdaterAndAlwaysOnStaysAlive(t *testing.T) {
 	default:
 	}
 }
+
+func TestIdleDurationWithoutGameAccelerationAutoPausesAndCloses(t *testing.T) {
+	store := config.NewStore(t.TempDir())
+	cfg := config.DefaultConfig()
+	cfg.GracePeriodSeconds = 30
+	guard := NewGuardian(store, true)
+
+	// 1. User opens Leigod with duration paused -> stays running-idle
+	res := guard.processSnapshotTick(&cfg, winplatform.LeigodProcessSnapshot{
+		Running:              true,
+		MainPID:              30300,
+		HasVisibleMainWindow: true,
+	}, &llog.ParsedLogState{
+		LatestPID:     30300,
+		DurationState: llog.DurationStatePaused,
+	})
+	if res != "running-idle" {
+		t.Fatalf("expected running-idle when paused, got %s", res)
+	}
+
+	// 2. User clicks "开启时长" (recover-user-time) WITHOUT accelerating any game!
+	res = guard.processSnapshotTick(&cfg, winplatform.LeigodProcessSnapshot{
+		Running:              true,
+		MainPID:              30300,
+		HasVisibleMainWindow: true,
+	}, &llog.ParsedLogState{
+		LatestPID:          30300,
+		IsAccelerating:     false,
+		DurationState:      llog.DurationStateActive,
+		DurationEventCount: 1,
+	})
+	if res != "idle-duration-countdown-started" {
+		t.Fatalf("expected idle-duration-countdown-started, got %s", res)
+	}
+
+	// 3. Fast-forward grace deadline -> must trigger idle-duration-expired-paused AND auto-exit in on_demand mode!
+	guard.mu.Lock()
+	guard.graceDeadlineUnix = 1
+	guard.mu.Unlock()
+
+	res = guard.processSnapshotTick(&cfg, winplatform.LeigodProcessSnapshot{
+		Running:              true,
+		MainPID:              30300,
+		HasVisibleMainWindow: true,
+	}, &llog.ParsedLogState{
+		LatestPID:          30300,
+		IsAccelerating:     false,
+		DurationState:      llog.DurationStateActive,
+		DurationEventCount: 1,
+	})
+	if res != "idle-duration-expired-paused" {
+		t.Fatalf("expected idle-duration-expired-paused, got %s", res)
+	}
+	select {
+	case <-guard.ShutdownChan():
+	default:
+		t.Fatalf("expected on_demand daemon to request auto-exit after idle-duration-expired-paused")
+	}
+}

@@ -200,6 +200,9 @@ func (s *Store) LoadConfig() (Config, error) {
 		return DefaultConfig(), err
 	}
 
+	// Strip optional UTF-8 BOM (e.g. written by Windows Notepad or PowerShell 5.1) before parsing.
+	raw = bytes.TrimPrefix(raw, []byte{0xEF, 0xBB, 0xBF})
+
 	// Merge onto DefaultConfig so newly added boolean fields keep sensible defaults.
 	cfg := DefaultConfig()
 	if uErr := json.Unmarshal(raw, &cfg); uErr != nil {
@@ -231,6 +234,7 @@ func (s *Store) LoadRuntimeState() (RuntimeState, error) {
 		}
 		return st, err
 	}
+	raw = bytes.TrimPrefix(raw, []byte{0xEF, 0xBB, 0xBF})
 	if uErr := json.Unmarshal(raw, &st); uErr != nil {
 		return st, uErr
 	}
@@ -259,6 +263,7 @@ func (s *Store) LoadDaemonEndpoint() (*DaemonEndpoint, error) {
 	if err != nil {
 		return nil, err
 	}
+	raw = bytes.TrimPrefix(raw, []byte{0xEF, 0xBB, 0xBF})
 	var ep DaemonEndpoint
 	if err := json.Unmarshal(raw, &ep); err != nil {
 		return nil, err

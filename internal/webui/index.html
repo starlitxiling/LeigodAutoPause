@@ -601,16 +601,16 @@
 
       <div class="form-row">
         <div class="row-info">
-          <div class="row-title">游戏退出后倒计时自动停加速并暂停</div>
-          <div class="row-desc">自动识别当前加速游戏（含无畏契约、Steam 游戏库等），游戏关闭达宽限时间后自动停加速并暂停</div>
+          <div class="row-title">无游戏运行 / 空挂计费倒计时自动暂停</div>
+          <div class="row-desc">无论是游戏退出，还是开启了时长计费却未加速任何游戏，满宽限时间后均自动停加速、暂停时长并关闭</div>
         </div>
-        <input type="checkbox" id="chk-game-monitor" class="switch-checkbox" checked aria-label="开启游戏进程退出倒计时自动暂停" />
+        <input type="checkbox" id="chk-game-monitor" class="switch-checkbox" checked aria-label="开启无游戏运行或空挂计费倒计时自动暂停" />
       </div>
 
       <div class="form-row">
         <div class="row-info">
-          <div class="row-title">游戏退出等待宽限时间</div>
-          <div class="row-desc">防止切服或重启游戏时频繁断开加速；倒计时内重开游戏会自动恢复监控</div>
+          <div class="row-title">无游戏 / 空挂等待宽限时间</div>
+          <div class="row-desc">防止切服、重开游戏或刚开时长选游戏时过早断开；倒计时内启动加速并打开游戏会自动恢复监控</div>
         </div>
         <select id="sel-grace-sec" aria-label="游戏退出等待宽限时间">
           <option value="180">3 分钟</option>
@@ -789,8 +789,8 @@
           document.getElementById("val-asar").textContent = "监控游戏中";
           document.getElementById("note-asar").textContent = snap.runtime && snap.runtime.current_game_name ? ("当前加速: " + snap.runtime.current_game_name) : "游戏进程运行正常";
         } else if (snap.monitor_state === "counting") {
-          document.getElementById("val-asar").textContent = "退出倒计时 " + formatMMSS(snap.countdown_remaining_sec);
-          document.getElementById("note-asar").textContent = "倒计时结束自动停加速并暂停";
+          document.getElementById("val-asar").textContent = "防忘关倒计时 " + formatMMSS(snap.countdown_remaining_sec);
+          document.getElementById("note-asar").textContent = "无游戏或空挂计费 · 到期自动暂停关闭";
         } else if (snap.leigod_running) {
           document.getElementById("val-asar").textContent = "监听雷神窗口中";
           document.getElementById("note-asar").textContent = "点 × 或退出即停加速并暂停";

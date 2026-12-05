@@ -4,15 +4,25 @@ import (
 	"bytes"
 	"encoding/json"
 	"os"
+	"path"
 	"path/filepath"
 	"regexp"
 	"sort"
 	"strconv"
 	"strings"
+	"sync"
 	"time"
 )
 
-const maxLogTailBytes = 768 * 1024
+const maxLogTailBytes = 4 * 1024 * 1024
+
+var (
+	logScanCacheMu    sync.Mutex
+	cachedMainPath    string
+	cachedMainSize    int64
+	cachedMainMtime   int64
+	cachedParsedState ParsedLogState
+)
 
 var (
 	urlTokenRe  = regexp.MustCompile(`account_token=([A-Za-z0-9_\-]{18,96})`)
@@ -49,9 +59,20 @@ var CommunityGameProcesses = map[int][]string{
 	2639: {"Adjust.exe", "javaw.exe", "java.exe"},
 }
 
+type DurationEventState int
+
+const (
+	DurationStateUnknown DurationEventState = iota
+	DurationStateActive
+	DurationStatePaused
+)
+
 type ParsedLogState struct {
 	LatestToken        string
+	LatestPID          int
 	IsAccelerating     bool
+	DurationState      DurationEventState
+	DurationEventCount int
 	CurrentGameID      int
 	CurrentGameName    string
 	LastManualPauseHit bool
@@ -103,8 +124,28 @@ func ScanLeigodLogs(leigodDir string) ParsedLogState {
 	sort.Slice(httpLogs, func(i, j int) bool { return httpLogs[i].mtime.After(httpLogs[j].mtime) })
 
 	if len(mainLogs) > 0 {
-		tail := readTail(mainLogs[0].path, maxLogTailBytes)
-		parseMainLogTail(tail, &out)
+		mPath := mainLogs[0].path
+		if st, sErr := os.Stat(mPath); sErr == nil {
+			mSize := st.Size()
+			mTime := st.ModTime().UnixNano()
+			logScanCacheMu.Lock()
+			if mPath == cachedMainPath && mSize == cachedMainSize && mTime == cachedMainMtime && cachedParsedState.LatestToken != "" {
+				cached := cachedParsedState
+				logScanCacheMu.Unlock()
+				return cached
+			}
+			logScanCacheMu.Unlock()
+
+			tail := readTail(mPath, maxLogTailBytes)
+			parseMainLogTail(tail, &out)
+
+			logScanCacheMu.Lock()
+			cachedMainPath = mPath
+			cachedMainSize = mSize
+			cachedMainMtime = mTime
+			cachedParsedState = out
+			logScanCacheMu.Unlock()
+		}
 	}
 	if out.LatestToken == "" && len(httpLogs) > 0 {
 		tail := readTail(httpLogs[0].path, maxLogTailBytes)
@@ -179,6 +220,9 @@ func parseMainLogTail(data []byte, out *ParsedLogState) {
 	for i := len(lines) - 1; i >= 0; i-- {
 		if m := linePidRe.FindSubmatch(lines[i]); len(m) >= 2 {
 			latestPID = string(m[1])
+			if n, err := strconv.Atoi(latestPID); err == nil {
+				out.LatestPID = n
+			}
 			break
 		}
 	}
@@ -198,6 +242,8 @@ func parseMainLogTail(data []byte, out *ParsedLogState) {
 				switch st {
 				case "running", "speeding":
 					out.IsAccelerating = true
+					out.DurationState = DurationStateActive
+					out.DurationEventCount++
 					out.LastManualPauseHit = false
 					if ev.Option.GameID > 0 {
 						out.CurrentGameID = ev.Option.GameID
@@ -210,9 +256,16 @@ func parseMainLogTail(data []byte, out *ParsedLogState) {
 						out.CurrentGameName = ev.Option.GameName
 					}
 				case "normal", "stopped", "idle":
+					// Note: stopping game acceleration in Leigod does NOT pause billing duration!
 					out.IsAccelerating = false
 				}
 			}
+			continue
+		}
+		if strings.Contains(line, "ipc handle recover-user-time") {
+			out.DurationState = DurationStateActive
+			out.DurationEventCount++
+			out.LastManualPauseHit = false
 			continue
 		}
 		if strings.Contains(line, "ipc handle stop-acc") {
@@ -221,14 +274,94 @@ func parseMainLogTail(data []byte, out *ParsedLogState) {
 		}
 		if strings.Contains(line, "ipc handle pause-user-time") {
 			out.IsAccelerating = false
+			out.DurationState = DurationStatePaused
+			out.DurationEventCount++
 			out.LastManualPauseHit = true
 			continue
 		}
 	}
 }
 
-// ResolveProcessesForGame returns target .exe process names (lowercase) for a given gameId and custom map.
-func ResolveProcessesForGame(gameID int, custom map[string]string) []string {
+var (
+	datacenterCacheMu    sync.Mutex
+	datacenterCachePath  string
+	datacenterCacheMtime int64
+	datacenterGameExes   map[int][]string
+)
+
+type datacenterGameEntry struct {
+	ParentGameID int `json:"parent_game_id"`
+	GameID       int `json:"game_id"`
+	Info         struct {
+		RegRelativePath string `json:"reg_relativepath"`
+	} `json:"info"`
+}
+
+func lookupDatacenterGameExes(leigodDir string, gameID int) []string {
+	if strings.TrimSpace(leigodDir) == "" || gameID <= 0 {
+		return nil
+	}
+	jsonPath := filepath.Join(leigodDir, "resources", "leishenSdk", "datacenter", "game_path_valid.json")
+	st, err := os.Stat(jsonPath)
+	if err != nil || st.Size() <= 2 || st.Size() > 16*1024*1024 {
+		return nil
+	}
+	mtime := st.ModTime().UnixNano()
+
+	datacenterCacheMu.Lock()
+	defer datacenterCacheMu.Unlock()
+
+	if datacenterGameExes == nil || datacenterCachePath != jsonPath || datacenterCacheMtime != mtime {
+		raw, rErr := os.ReadFile(jsonPath)
+		if rErr != nil {
+			return nil
+		}
+		var entries []datacenterGameEntry
+		if uErr := json.Unmarshal(raw, &entries); uErr != nil {
+			return nil
+		}
+		parsed := make(map[int][]string, len(entries))
+		addExe := func(id int, exe string) {
+			if id <= 0 || exe == "" {
+				return
+			}
+			for _, existing := range parsed[id] {
+				if existing == exe {
+					return
+				}
+			}
+			parsed[id] = append(parsed[id], exe)
+		}
+		for _, item := range entries {
+			rel := strings.TrimSpace(item.Info.RegRelativePath)
+			if rel == "" {
+				continue
+			}
+			for _, part := range strings.FieldsFunc(rel, func(r rune) bool {
+				return r == ';' || r == '|' || r == ','
+			}) {
+				norm := strings.ReplaceAll(strings.TrimSpace(part), "\\", "/")
+				base := strings.ToLower(strings.TrimSpace(path.Base(norm)))
+				if !strings.HasSuffix(base, ".exe") || len(base) <= 4 {
+					continue
+				}
+				if strings.HasPrefix(base, "unins") || base == "crashreportclient.exe" {
+					continue
+				}
+				addExe(item.GameID, base)
+				addExe(item.ParentGameID, base)
+			}
+		}
+		datacenterCachePath = jsonPath
+		datacenterCacheMtime = mtime
+		datacenterGameExes = parsed
+	}
+	return datacenterGameExes[gameID]
+}
+
+// ResolveProcessesForGame returns target .exe process names (lowercase) for a given gameId,
+// consulting user custom overrides, CommunityGameProcesses, and Leigod's local game_path_valid.json.
+func ResolveProcessesForGame(gameID int, custom map[string]string, leigodDir ...string) []string {
 	if gameID <= 0 {
 		return nil
 	}
@@ -244,6 +377,13 @@ func ResolveProcessesForGame(gameID int, custom map[string]string) []string {
 			out = append(out, strings.ToLower(p))
 		}
 		return out
+	}
+	if len(leigodDir) > 0 && leigodDir[0] != "" {
+		if dc := lookupDatacenterGameExes(leigodDir[0], gameID); len(dc) > 0 {
+			out := make([]string, len(dc))
+			copy(out, dc)
+			return out
+		}
 	}
 	return nil
 }

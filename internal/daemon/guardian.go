@@ -59,19 +59,23 @@ type Guardian struct {
 	shutdownClient *leigodapi.Client
 	isDaemonMode   bool
 
-	mu                     sync.Mutex
-	wasLeigodRunning       bool
-	hasGuardedSession      bool
-	trackedMainPID         uint32
-	visibleStableTicks     int
-	hiddenWindowTicks      int
-	exitConfirmTicks       int
-	idleWithoutLeigodTicks int
-	lastUIPollUnix         int64
-	monitorState           string
-	graceDeadlineUnix      int64
-	lastGuardAction        string
-	shutdownRequest        chan struct{}
+	mu                        sync.Mutex
+	wasLeigodRunning          bool
+	hasGuardedSession         bool
+	wasAccelerating           bool
+	trackedMainPID            uint32
+	billingCheckedPID         uint32
+	cloudInitialBillingActive bool
+	lastDurationEventCount    int
+	visibleStableTicks        int
+	hiddenWindowTicks         int
+	exitConfirmTicks          int
+	idleWithoutLeigodTicks    int
+	lastUIPollUnix            int64
+	monitorState              string
+	graceDeadlineUnix         int64
+	lastGuardAction           string
+	shutdownRequest           chan struct{}
 }
 
 func NewGuardian(store *config.Store, isDaemonMode bool) *Guardian {
@@ -121,6 +125,28 @@ func (g *Guardian) maybeAutoExitOnDemand(cfg *config.Config, reason string) bool
 	g.store.AppendLog("雷神已关闭且暂停流程完成，按需守护自动退出 (" + reason + " · 恢复 0 后台驻留)")
 	g.RequestDaemonStop()
 	return true
+}
+
+// probeInitialBillingState queries /api/user/info once per Leigod launch PID so even if billing
+// duration was already ticking before Leigod opened (without clicking recover-user-time in UI),
+// our idle countdown protection still catches it.
+func (g *Guardian) probeInitialBillingState(pid uint32) {
+	time.Sleep(1500 * time.Millisecond)
+	tok, _ := g.ResolveEffectiveToken()
+	if tok == "" {
+		return
+	}
+	ctx, cancel := context.WithTimeout(context.Background(), 4*time.Second)
+	info, err := g.apiClient.GetUserInfo(ctx, tok)
+	cancel()
+	if err != nil || info == nil {
+		return
+	}
+	g.mu.Lock()
+	if g.trackedMainPID == pid {
+		g.cloudInitialBillingActive = (info.PauseStatusID == 0)
+	}
+	g.mu.Unlock()
 }
 
 // EnsureCleanOfficialAsar guarantees resources/app.asar is 100% unmodified official version
@@ -515,11 +541,27 @@ func (g *Guardian) processSnapshotTick(
 	g.idleWithoutLeigodTicks = 0
 	g.exitConfirmTicks = 0
 
-	// Reset window tracking whenever MainPID changes (e.g. bootstrapper PID -> real client PID).
+	// Reset window & session tracking whenever MainPID changes (e.g. bootstrapper PID -> real client PID).
 	if procSnap.MainPID != 0 && procSnap.MainPID != g.trackedMainPID {
 		g.trackedMainPID = procSnap.MainPID
 		g.visibleStableTicks = 0
 		g.hiddenWindowTicks = 0
+		g.wasAccelerating = false
+		g.cloudInitialBillingActive = false
+		g.lastDurationEventCount = 0
+		g.graceDeadlineUnix = 0
+		if g.isDaemonMode && g.billingCheckedPID != procSnap.MainPID {
+			g.billingCheckedPID = procSnap.MainPID
+			go g.probeInitialBillingState(procSnap.MainPID)
+		}
+	}
+
+	// Ignore log state from an older closed Leigod PID during the first ~0.5s before the new PID writes to main-*.log.
+	if overrideLog == nil && procSnap.MainPID != 0 && logState.LatestPID != 0 && uint32(logState.LatestPID) != procSnap.MainPID {
+		logState.IsAccelerating = false
+		logState.DurationState = llog.DurationStateUnknown
+		logState.DurationEventCount = 0
+		logState.LastManualPauseHit = false
 	}
 
 	// Case 2: Track Leigod main window visibility on the SAME stable PID -> intercept clicking × (hide-to-tray)!
@@ -548,14 +590,74 @@ func (g *Guardian) processSnapshotTick(
 		}
 	}
 
-	// Case 3: Game process exit countdown auto-pause (when accelerating)
-	if !cfg.GameMonitorEnabled || !logState.IsAccelerating {
+	// Case 3: Idle billing duration OR game process exit countdown auto-pause!
+	// Determine whether account billing time is currently ticking down:
+	isBillingActive := logState.IsAccelerating
+	if !isBillingActive {
+		switch logState.DurationState {
+		case llog.DurationStateActive:
+			isBillingActive = true
+		case llog.DurationStatePaused:
+			isBillingActive = false
+		default:
+			isBillingActive = g.cloudInitialBillingActive
+		}
+	}
+
+	if logState.DurationEventCount != g.lastDurationEventCount {
+		g.lastDurationEventCount = logState.DurationEventCount
+		// Reset countdown whenever the user explicitly toggles recover/pause/accelerate!
+		g.graceDeadlineUnix = 0
+	}
+	if logState.IsAccelerating != g.wasAccelerating {
+		g.wasAccelerating = logState.IsAccelerating
+		g.graceDeadlineUnix = 0
+	}
+
+	if !cfg.GameMonitorEnabled || (!logState.IsAccelerating && !isBillingActive) {
 		g.monitorState = "idle"
 		g.graceDeadlineUnix = 0
 		g.mu.Unlock()
 		return "running-idle"
 	}
 
+	nowUnix := time.Now().Unix()
+
+	// Branch 3A: Billing duration IS ticking (e.g. user clicked "开启时长" or stopped acceleration without pausing),
+	// AND no game is being accelerated right now -> start/advance idle anti-drain countdown!
+	if !logState.IsAccelerating && isBillingActive {
+		if g.graceDeadlineUnix == 0 {
+			g.monitorState = "counting"
+			g.graceDeadlineUnix = nowUnix + int64(cfg.GracePeriodSeconds)
+			g.mu.Unlock()
+			g.store.AppendLog(fmt.Sprintf("检测到时长正在计费消耗但未加速任何游戏，进入 %d 秒防忘关自动暂停倒计时", cfg.GracePeriodSeconds))
+			return "idle-duration-countdown-started"
+		}
+		if nowUnix >= g.graceDeadlineUnix {
+			g.wasLeigodRunning = false
+			g.trackedMainPID = 0
+			g.visibleStableTicks = 0
+			g.hiddenWindowTicks = 0
+			g.cloudInitialBillingActive = false
+			g.monitorState = "idle"
+			g.graceDeadlineUnix = 0
+			g.mu.Unlock()
+
+			killClient := cfg.CloseAction == config.CloseActionExitAndPause
+			g.store.AppendLog("时长空挂未加速已达宽限时间，自动暂停账号时长并关闭雷神客户端")
+			pCtx, cancel := context.WithTimeout(context.Background(), 4500*time.Millisecond)
+			_, _ = g.StopLeigodAndPauseNow(pCtx, "idle-duration-countdown", killClient)
+			cancel()
+			if killClient {
+				_ = g.maybeAutoExitOnDemand(cfg, "idle-duration-countdown")
+			}
+			return "idle-duration-expired-paused"
+		}
+		g.mu.Unlock()
+		return "counting"
+	}
+
+	// Branch 3B: A specific game IS being accelerated -> monitor its game process!
 	for _, exID := range cfg.ExcludedGameIDs {
 		if logState.CurrentGameID == exID {
 			g.monitorState = "idle"
@@ -565,7 +667,7 @@ func (g *Guardian) processSnapshotTick(
 		}
 	}
 
-	targetExes := llog.ResolveProcessesForGame(logState.CurrentGameID, cfg.CustomGameProcesses)
+	targetExes := llog.ResolveProcessesForGame(logState.CurrentGameID, cfg.CustomGameProcesses, leigodDir)
 	gameRunning := procSnap.HasSteamGameRunning
 	if !gameRunning {
 		for _, exe := range targetExes {
@@ -581,7 +683,6 @@ func (g *Guardian) processSnapshotTick(
 		return "unmapped-game"
 	}
 
-	nowUnix := time.Now().Unix()
 	if gameRunning {
 		g.monitorState = "active"
 		g.graceDeadlineUnix = 0
@@ -604,15 +705,19 @@ func (g *Guardian) processSnapshotTick(
 		g.trackedMainPID = 0
 		g.visibleStableTicks = 0
 		g.hiddenWindowTicks = 0
+		g.cloudInitialBillingActive = false
 		g.monitorState = "idle"
 		g.graceDeadlineUnix = 0
 		g.mu.Unlock()
 
+		killClient := cfg.CloseAction == config.CloseActionExitAndPause
 		g.store.AppendLog("游戏退出宽限倒计时结束，自动停止雷神加速并暂停账号时长")
 		pCtx, cancel := context.WithTimeout(context.Background(), 4500*time.Millisecond)
-		_, _ = g.StopLeigodAndPauseNow(pCtx, "game-exit-countdown", true)
+		_, _ = g.StopLeigodAndPauseNow(pCtx, "game-exit-countdown", killClient)
 		cancel()
-		_ = g.maybeAutoExitOnDemand(cfg, "game-exit-countdown")
+		if killClient {
+			_ = g.maybeAutoExitOnDemand(cfg, "game-exit-countdown")
+		}
 		return "countdown-expired-paused"
 	}
 
