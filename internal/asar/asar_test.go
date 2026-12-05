@@ -105,6 +105,10 @@ func TestPatchIdempotentAndRestore(t *testing.T) {
 	tmp := t.TempDir()
 	origMain := `"use strict";require("bytenode");require("./main.jsc");`
 	asarPath := createMockAsar(t, tmp, origMain)
+	origAsarBytes, err := os.ReadFile(asarPath)
+	if err != nil {
+		t.Fatalf("read initial mock asar: %v", err)
+	}
 
 	patched, hasOrig, err := InspectStatus(asarPath)
 	if err != nil {
@@ -171,9 +175,13 @@ func TestPatchIdempotentAndRestore(t *testing.T) {
 		t.Fatalf("Patch v2 overwrote main.orig.js! got %q", string(gotOrig2))
 	}
 
-	// Restore back to exact unpatched state
+	// Restore back to exact unpatched state (byte-for-byte identical via .orig.bak!)
 	if err := Restore(asarPath); err != nil {
 		t.Fatalf("Restore: %v", err)
+	}
+	restoredAsarBytes, err := os.ReadFile(asarPath)
+	if err != nil || !bytes.Equal(restoredAsarBytes, origAsarBytes) {
+		t.Fatalf("expected byte-for-byte identical app.asar after Restore (got %d bytes, want %d bytes)", len(restoredAsarBytes), len(origAsarBytes))
 	}
 	patched, hasOrig, err = InspectStatus(asarPath)
 	if err != nil || patched || hasOrig {

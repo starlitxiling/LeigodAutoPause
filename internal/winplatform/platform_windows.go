@@ -461,6 +461,8 @@ func InspectLeigodState() LeigodProcessSnapshot {
 	}
 
 	leigodPIDs := make(map[uint32]bool, 8)
+	leigodParentByPID := make(map[uint32]uint32, 8)
+	var leigodOrder []uint32
 	for {
 		exeName := strings.ToLower(syscall.UTF16ToString(entry.ExeFile[:]))
 		if exeName != "" {
@@ -469,10 +471,9 @@ func InspectLeigodState() LeigodProcessSnapshot {
 		switch exeName {
 		case "leigod.exe":
 			out.Running = true
-			if out.MainPID == 0 {
-				out.MainPID = entry.ProcessID
-			}
 			leigodPIDs[entry.ProcessID] = true
+			leigodParentByPID[entry.ProcessID] = entry.ParentProcessID
+			leigodOrder = append(leigodOrder, entry.ProcessID)
 			if out.ExeDir == "" {
 				if img := queryProcessImagePath(entry.ProcessID); img != "" {
 					if root, _, ok := locator.ValidateLeigodDir(img); ok {
@@ -504,6 +505,18 @@ func InspectLeigodState() LeigodProcessSnapshot {
 	}
 
 	if len(leigodPIDs) > 0 {
+		// Pick the Electron root browser process (parent PID is NOT another leigod.exe),
+		// so MainPID stays constant even if child GPU/utility processes restart.
+		for _, pid := range leigodOrder {
+			if !leigodPIDs[leigodParentByPID[pid]] {
+				out.MainPID = pid
+				break
+			}
+		}
+		if out.MainPID == 0 && len(leigodOrder) > 0 {
+			out.MainPID = leigodOrder[0]
+		}
+
 		enumCbOnce.Do(func() {
 			enumWindowsCb = syscall.NewCallback(enumWindowsProc)
 		})

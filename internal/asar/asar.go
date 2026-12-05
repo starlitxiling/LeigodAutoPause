@@ -501,18 +501,26 @@ func Patch(asarPath string, pluginJS string) error {
 	return rewriteAsar(asarPath, overrides, nil)
 }
 
-// Restore reverts dist/main/main.js back to dist/main/main.orig.js and removes dist/main/main.orig.js.
+// Restore reverts app.asar back to its byte-exact original backup (.orig.bak) first so
+// Leigod's verify_app_asar=1 MD5 / ElectronAsarIntegrity header hash remains 100% intact.
 func Restore(asarPath string) error {
+	bakPath := asarPath + ".orig.bak"
+	if bakData, bErr := os.ReadFile(bakPath); bErr == nil && len(bakData) > 16 {
+		tmpPath := asarPath + ".restore.tmp"
+		if wErr := os.WriteFile(tmpPath, bakData, 0o644); wErr == nil {
+			if rErr := os.Rename(tmpPath, asarPath); rErr == nil {
+				return nil
+			}
+			_ = os.Remove(tmpPath)
+		}
+		return os.WriteFile(asarPath, bakData, 0o644)
+	}
+
 	origBytes, err := ReadFile(asarPath, OrigBackupEntryPath)
 	if err != nil {
-		// Fallback to external .orig.bak if not patched or orig entry missing.
 		patched, _, sErr := InspectStatus(asarPath)
 		if sErr == nil && !patched {
 			return nil // Already unpatched!
-		}
-		bakPath := asarPath + ".orig.bak"
-		if bakData, bErr := os.ReadFile(bakPath); bErr == nil && len(bakData) > 16 {
-			return os.WriteFile(asarPath, bakData, 0o644)
 		}
 		return fmt.Errorf("%w: %v", ErrBackupNotFound, err)
 	}
