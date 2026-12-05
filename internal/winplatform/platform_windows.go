@@ -35,12 +35,34 @@ const (
 	wmDestroy         = 0x0002
 	wmQueryEndSession = 0x0011
 	wmEndSession      = 0x0016
+	gwOwner           = 4
 
 	seeMaskNoCloseProcess = 0x00000040
 	swHide                = 0
 	infiniteTimeout       = 0xFFFFFFFF
 	waitTimeoutCode       = 0x00000102
 )
+
+type LeigodProcessSnapshot struct {
+	Running              bool
+	ExeDir               string
+	HasVisibleMainWindow bool
+	RunningProcesses     map[string]bool
+	HasSteamGameRunning  bool
+}
+
+type rectWin struct {
+	Left, Top, Right, Bottom int32
+}
+
+type windowPlacement struct {
+	Length           uint32
+	Flags            uint32
+	ShowCmd          uint32
+	PtMinPosition    point
+	PtMaxPosition    point
+	RcNormalPosition rectWin
+}
 
 var (
 	modKernel32 = syscall.NewLazyDLL("kernel32.dll")
@@ -66,6 +88,12 @@ var (
 	procMessageBoxW                = modUser32.NewProc("MessageBoxW")
 	procShutdownBlockReasonCreate  = modUser32.NewProc("ShutdownBlockReasonCreate")
 	procShutdownBlockReasonDestroy = modUser32.NewProc("ShutdownBlockReasonDestroy")
+	procEnumWindows                = modUser32.NewProc("EnumWindows")
+	procGetWindowThreadProcessId   = modUser32.NewProc("GetWindowThreadProcessId")
+	procIsWindowVisible            = modUser32.NewProc("IsWindowVisible")
+	procGetWindow                  = modUser32.NewProc("GetWindow")
+	procGetWindowPlacement         = modUser32.NewProc("GetWindowPlacement")
+	procGetWindowRect              = modUser32.NewProc("GetWindowRect")
 
 	procGetTokenInformation = modAdvapi32.NewProc("GetTokenInformation")
 	procRegOpenKeyExW       = modAdvapi32.NewProc("RegOpenKeyExW")
@@ -347,46 +375,146 @@ func queryProcessImagePath(pid uint32) string {
 	return syscall.UTF16ToString(buf[:size])
 }
 
-func IsLeigodRunning() (bool, string) {
+var (
+	enumMu             sync.Mutex
+	enumTargetPIDs     map[uint32]bool
+	enumFoundMainShown bool
+	enumWindowsCb      uintptr
+	enumCbOnce         sync.Once
+)
+
+func enumWindowsProc(hwnd uintptr, _ uintptr) uintptr {
+	vis, _, _ := procIsWindowVisible.Call(hwnd)
+	if vis == 0 {
+		return 1 // continue
+	}
+	var pid uint32
+	procGetWindowThreadProcessId.Call(hwnd, uintptr(unsafe.Pointer(&pid)))
+	if !enumTargetPIDs[pid] {
+		return 1
+	}
+	// Must be top-level unowned window (excludes tooltips/popups owned by main window)
+	owner, _, _ := procGetWindow.Call(hwnd, gwOwner)
+	if owner != 0 {
+		return 1
+	}
+
+	// Check normal (restored) window size via GetWindowPlacement so even minimized-to-taskbar
+	// windows (-32000,-32000) report their true 854x533 main window dimensions!
+	var wp windowPlacement
+	wp.Length = uint32(unsafe.Sizeof(wp))
+	w := int32(0)
+	h := int32(0)
+	if ok, _, _ := procGetWindowPlacement.Call(hwnd, uintptr(unsafe.Pointer(&wp))); ok != 0 {
+		w = wp.RcNormalPosition.Right - wp.RcNormalPosition.Left
+		h = wp.RcNormalPosition.Bottom - wp.RcNormalPosition.Top
+	}
+	var curRect rectWin
+	if ok, _, _ := procGetWindowRect.Call(hwnd, uintptr(unsafe.Pointer(&curRect))); ok != 0 {
+		cw := curRect.Right - curRect.Left
+		ch := curRect.Bottom - curRect.Top
+		if cw > w {
+			w = cw
+		}
+		if ch > h {
+			h = ch
+		}
+	}
+
+	// Leigod main/login window is ~854x533 (>= 520x360), while ad/notice popups are much smaller.
+	if w >= 520 && h >= 360 {
+		enumFoundMainShown = true
+		return 0 // stop enumeration early
+	}
+	return 1
+}
+
+var steamIgnoredExes = map[string]bool{
+	"steam.exe":            true,
+	"steamwebhelper.exe":   true,
+	"steamservice.exe":     true,
+	"steamerrorreporter.exe": true,
+	"gameoverlayui.exe":    true,
+	"wallpaper32.exe":      true,
+	"wallpaper64.exe":      true,
+	"ui32.exe":             true,
+	"crashpad_handler.exe": true,
+}
+
+func InspectLeigodState() LeigodProcessSnapshot {
+	out := LeigodProcessSnapshot{
+		RunningProcesses: make(map[string]bool, 128),
+	}
 	snap, _, _ := procCreateToolhelp32Snapshot.Call(th32csSnapProcess, 0)
 	if snap == 0 || snap == ^uintptr(0) {
-		return false, ""
+		return out
 	}
 	defer syscall.CloseHandle(syscall.Handle(snap))
 
 	var entry processEntry32W
 	entry.Size = uint32(unsafe.Sizeof(entry))
-
 	r1, _, _ := procProcess32FirstW.Call(snap, uintptr(unsafe.Pointer(&entry)))
 	if r1 == 0 {
-		return false, ""
+		return out
 	}
 
-	foundRunning := false
-	detectedDir := ""
+	leigodPIDs := make(map[uint32]bool, 8)
 	for {
 		exeName := strings.ToLower(syscall.UTF16ToString(entry.ExeFile[:]))
-		if exeName == "leigod.exe" {
-			foundRunning = true
-			if img := queryProcessImagePath(entry.ProcessID); img != "" {
-				if root, _, ok := locator.ValidateLeigodDir(img); ok {
-					detectedDir = root
-					break
+		if exeName != "" {
+			out.RunningProcesses[exeName] = true
+		}
+		switch exeName {
+		case "leigod.exe":
+			out.Running = true
+			leigodPIDs[entry.ProcessID] = true
+			if out.ExeDir == "" {
+				if img := queryProcessImagePath(entry.ProcessID); img != "" {
+					if root, _, ok := locator.ValidateLeigodDir(img); ok {
+						out.ExeDir = root
+					}
 				}
 			}
-		} else if exeName == "leigod_launcher.exe" && detectedDir == "" {
-			if img := queryProcessImagePath(entry.ProcessID); img != "" {
-				if root, _, ok := locator.ValidateLeigodDir(img); ok {
-					detectedDir = root
+		case "leigod_launcher.exe":
+			if out.ExeDir == "" {
+				if img := queryProcessImagePath(entry.ProcessID); img != "" {
+					if root, _, ok := locator.ValidateLeigodDir(img); ok {
+						out.ExeDir = root
+					}
+				}
+			}
+		default:
+			if !out.HasSteamGameRunning && !steamIgnoredExes[exeName] && strings.HasSuffix(exeName, ".exe") {
+				if img := strings.ToLower(queryProcessImagePath(entry.ProcessID)); strings.Contains(img, `\steamapps\common\`) {
+					out.HasSteamGameRunning = true
 				}
 			}
 		}
+
 		rNext, _, _ := procProcess32NextW.Call(snap, uintptr(unsafe.Pointer(&entry)))
 		if rNext == 0 {
 			break
 		}
 	}
-	return foundRunning, detectedDir
+
+	if len(leigodPIDs) > 0 {
+		enumCbOnce.Do(func() {
+			enumWindowsCb = syscall.NewCallback(enumWindowsProc)
+		})
+		enumMu.Lock()
+		enumTargetPIDs = leigodPIDs
+		enumFoundMainShown = false
+		procEnumWindows.Call(enumWindowsCb, 0)
+		out.HasVisibleMainWindow = enumFoundMainShown
+		enumMu.Unlock()
+	}
+
+	return out
+}
+
+func IsLeigodRunning() (bool, string) {
+	st := InspectLeigodState()
+	return st.Running, st.ExeDir
 }
 
 func TerminateLeigodProcesses() error {

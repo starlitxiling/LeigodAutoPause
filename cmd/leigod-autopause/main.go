@@ -20,12 +20,10 @@ func main() {
 	var (
 		flagDaemon            = flag.Bool("daemon", false, "以无感后台守护模式常驻运行")
 		flagElevatedInstall   = flag.Bool("elevated-install", false, "内部提权安装并启动计划任务")
-		flagElevatedRepatch   = flag.Bool("elevated-repatch", false, "内部提权重新注入 app.asar")
-		flagElevatedUninstall = flag.Bool("elevated-uninstall", false, "内部提权卸载计划任务并还原原版 app.asar")
-		flagRestartLeigod     = flag.Bool("restart-leigod", false, "重注入时若雷神运行中则自动重启雷神")
+		flagElevatedUninstall = flag.Bool("elevated-uninstall", false, "内部提权卸载计划任务并停止守护")
 		flagLeigodDir         = flag.String("leigod-dir", "", "指定雷神加速器根目录")
 		flagPauseNow          = flag.Bool("pause-now", false, "立即通过云端接口暂停账号时长并退出")
-		flagStatus            = flag.Bool("status", false, "输出当前守护与补丁 JSON 状态")
+		flagStatus            = flag.Bool("status", false, "输出当前守护 JSON 状态")
 		flagPreviewUI         = flag.Bool("preview-ui", false, "启动本地管理面板预览服务（供浏览器调试验收）")
 	)
 	flag.Parse()
@@ -37,14 +35,6 @@ func main() {
 	case *flagElevatedInstall:
 		if err := daemon.PerformElevatedInstall(store, *flagLeigodDir); err != nil {
 			store.AppendLog("提权安装失败: " + err.Error())
-			os.Exit(1)
-		}
-		os.Exit(0)
-
-	case *flagElevatedRepatch:
-		guard := daemon.NewGuardian(store, false)
-		if err := guard.PatchNow(*flagRestartLeigod); err != nil {
-			store.AppendLog("提权重注入失败: " + err.Error())
 			os.Exit(1)
 		}
 		os.Exit(0)

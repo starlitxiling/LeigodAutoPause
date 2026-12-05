@@ -14,36 +14,38 @@ import (
 	"leigod-autopause/internal/asar"
 	"leigod-autopause/internal/config"
 	"leigod-autopause/internal/leigodapi"
+	"leigod-autopause/internal/llog"
 	"leigod-autopause/internal/locator"
-	"leigod-autopause/internal/payload"
 	"leigod-autopause/internal/winplatform"
 )
 
 const (
-	WatchInterval             = 3 * time.Second
-	RecentCleanPauseWindowSec = 14
+	WatchInterval             = 800 * time.Millisecond
+	HiddenTrayConfirmTicks    = 2
+	RecentCleanPauseWindowSec = 10
 )
 
 type StatusSnapshot struct {
-	DaemonRunning      bool                `json:"daemon_running"`
-	DaemonPID          int                 `json:"daemon_pid"`
-	Elevated           bool                `json:"elevated"`
-	TaskInstalled      bool                `json:"task_installed"`
-	ExeInstalled       bool                `json:"exe_installed"`
-	InstalledExePath   string              `json:"installed_exe_path"`
-	LeigodDir          string              `json:"leigod_dir"`
-	AsarPath           string              `json:"asar_path"`
-	AsarExists         bool                `json:"asar_exists"`
-	AsarPatched        bool                `json:"asar_patched"`
-	PendingRepatch     bool                `json:"pending_repatch"`
-	LeigodRunning      bool                `json:"leigod_running"`
-	HasToken           bool                `json:"has_token"`
-	TokenMasked        string              `json:"token_masked"`
-	TokenSource        string              `json:"token_source"`
-	LastRepatchAt      string              `json:"last_repatch_at"`
-	LastGuardAction    string              `json:"last_guard_action"`
-	Config             config.Config       `json:"config"`
-	Runtime            config.RuntimeState `json:"runtime"`
+	DaemonRunning         bool                `json:"daemon_running"`
+	DaemonPID             int                 `json:"daemon_pid"`
+	Elevated              bool                `json:"elevated"`
+	TaskInstalled         bool                `json:"task_installed"`
+	ExeInstalled          bool                `json:"exe_installed"`
+	InstalledExePath      string              `json:"installed_exe_path"`
+	LeigodDir             string              `json:"leigod_dir"`
+	AsarPath              string              `json:"asar_path"`
+	AsarExists            bool                `json:"asar_exists"`
+	ZeroInvasionActive    bool                `json:"zero_invasion_active"`
+	LeigodRunning         bool                `json:"leigod_running"`
+	MainWindowVisible     bool                `json:"main_window_visible"`
+	HasToken              bool                `json:"has_token"`
+	TokenMasked           string              `json:"token_masked"`
+	TokenSource           string              `json:"token_source"`
+	MonitorState          string              `json:"monitor_state"`
+	CountdownRemainingSec int64               `json:"countdown_remaining_sec"`
+	LastGuardAction       string              `json:"last_guard_action"`
+	Config                config.Config       `json:"config"`
+	Runtime               config.RuntimeState `json:"runtime"`
 }
 
 type Guardian struct {
@@ -52,15 +54,14 @@ type Guardian struct {
 	shutdownClient *leigodapi.Client
 	isDaemonMode   bool
 
-	mu               sync.Mutex
-	lastAsarModNano  int64
-	lastAsarSize     int64
-	cachedPatched    bool
-	pendingRepatch   bool
-	wasLeigodRunning bool
-	lastRepatchAt    string
-	lastGuardAction  string
-	shutdownRequest  chan struct{}
+	mu                   sync.Mutex
+	wasLeigodRunning     bool
+	hadVisibleMainWindow bool
+	hiddenWindowTicks    int
+	monitorState         string
+	graceDeadlineUnix    int64
+	lastGuardAction      string
+	shutdownRequest      chan struct{}
 }
 
 func NewGuardian(store *config.Store, isDaemonMode bool) *Guardian {
@@ -69,14 +70,13 @@ func NewGuardian(store *config.Store, isDaemonMode bool) *Guardian {
 		apiClient:       leigodapi.NewClient(leigodapi.DefaultRequestTimeout),
 		shutdownClient:  leigodapi.NewClient(leigodapi.ShutdownRequestTimeout),
 		isDaemonMode:    isDaemonMode,
+		monitorState:    "idle",
 		shutdownRequest: make(chan struct{}),
 	}
 }
 
-func (g *Guardian) Store() *config.Store {
-	return g.store
-}
-
+func (g *Guardian) Store() *config.Store            { return g.store }
+func (g *Guardian) ShutdownChan() <-chan struct{}   { return g.shutdownRequest }
 func (g *Guardian) RequestDaemonStop() {
 	select {
 	case <-g.shutdownRequest:
@@ -85,12 +85,41 @@ func (g *Guardian) RequestDaemonStop() {
 	}
 }
 
-func (g *Guardian) ShutdownChan() <-chan struct{} {
-	return g.shutdownRequest
+// EnsureCleanOfficialAsar guarantees resources/app.asar is 100% unmodified official version
+// so Leigod's verify_app_asar=1 integrity check never triggers a crash.
+func (g *Guardian) EnsureCleanOfficialAsar() error {
+	cfg, _ := g.store.LoadConfig()
+	_, asarPath, ok := g.ResolveLeigodDir(&cfg)
+	if !ok {
+		return nil
+	}
+	patched, _, err := asar.InspectStatus(asarPath)
+	if err == nil && patched {
+		if rErr := asar.Restore(asarPath); rErr != nil {
+			return rErr
+		}
+		g.store.AppendLog("已自动将 app.asar 恢复为官方原版，启用零侵入无感监听模式")
+	}
+	return nil
 }
 
-// ResolveEffectiveToken checks runtime_state.json first, then falls back to Chromium LevelDB scan.
+// ResolveEffectiveToken checks Leigod's live llogs first, then runtime_state.json, then Chromium LevelDB.
 func (g *Guardian) ResolveEffectiveToken() (token string, source string) {
+	cfg, _ := g.store.LoadConfig()
+	if leigodDir, _, ok := g.ResolveLeigodDir(&cfg); ok {
+		parsed := llog.ScanLeigodLogs(leigodDir)
+		if parsed.LatestToken != "" {
+			rt, _ := g.store.LoadRuntimeState()
+			if rt.AccountToken != parsed.LatestToken {
+				rt.AccountToken = parsed.LatestToken
+				rt.TokenSource = "leigod_llogs"
+				rt.TokenUpdatedAt = time.Now().Format(time.RFC3339)
+				_ = g.store.SaveRuntimeState(rt)
+			}
+			return parsed.LatestToken, "leigod_llogs"
+		}
+	}
+
 	rt, err := g.store.LoadRuntimeState()
 	if err == nil && strings.TrimSpace(rt.AccountToken) != "" {
 		return strings.TrimSpace(rt.AccountToken), firstNonEmpty(rt.TokenSource, "runtime_state")
@@ -148,53 +177,62 @@ func (g *Guardian) ResolveLeigodDir(cfg *config.Config) (string, string, bool) {
 func (g *Guardian) Snapshot() StatusSnapshot {
 	cfg, _ := g.store.LoadConfig()
 	leigodDir, asarPath, asarValid := g.ResolveLeigodDir(&cfg)
-	running, runningDir := winplatform.IsLeigodRunning()
-	if runningDir != "" && !asarValid {
-		if root, ap, ok := locator.ValidateLeigodDir(runningDir); ok {
+	procSnap := winplatform.InspectLeigodState()
+	if procSnap.ExeDir != "" && !asarValid {
+		if root, ap, ok := locator.ValidateLeigodDir(procSnap.ExeDir); ok {
 			leigodDir, asarPath, asarValid = root, ap, true
 			cfg.LeigodDir = root
 			_, _ = g.store.SaveConfig(cfg)
 		}
 	}
 
-	patched := false
+	tok, tokSrc := g.ResolveEffectiveToken()
+	rt, _ := g.store.LoadRuntimeState()
 	if asarValid {
-		p, _, err := asar.InspectStatus(asarPath)
-		if err == nil {
-			patched = p
+		logParsed := llog.ScanLeigodLogs(leigodDir)
+		rt.IsAccelerating = procSnap.Running && logParsed.IsAccelerating
+		if logParsed.CurrentGameID > 0 {
+			rt.CurrentGameID = logParsed.CurrentGameID
+			rt.CurrentGameName = logParsed.CurrentGameName
 		}
 	}
 
-	rt, _ := g.store.LoadRuntimeState()
-	tok, tokSrc := g.ResolveEffectiveToken()
 	_, exeStatErr := os.Stat(g.store.InstalledExePath())
 
 	g.mu.Lock()
-	pending := g.pendingRepatch
-	lastRepatch := g.lastRepatchAt
+	monState := g.monitorState
+	deadline := g.graceDeadlineUnix
 	lastAction := g.lastGuardAction
 	g.mu.Unlock()
 
+	var remainSec int64
+	if monState == "counting" && deadline > 0 {
+		if diff := deadline - time.Now().Unix(); diff > 0 {
+			remainSec = diff
+		}
+	}
+
 	return StatusSnapshot{
-		DaemonRunning:    g.isDaemonMode,
-		DaemonPID:        os.Getpid(),
-		Elevated:         winplatform.IsProcessElevated(),
-		TaskInstalled:    winplatform.IsScheduledTaskInstalled(),
-		ExeInstalled:     exeStatErr == nil,
-		InstalledExePath: g.store.InstalledExePath(),
-		LeigodDir:        leigodDir,
-		AsarPath:         asarPath,
-		AsarExists:       asarValid,
-		AsarPatched:      patched,
-		PendingRepatch:   pending,
-		LeigodRunning:    running,
-		HasToken:         tok != "",
-		TokenMasked:      maskToken(tok),
-		TokenSource:      tokSrc,
-		LastRepatchAt:    lastRepatch,
-		LastGuardAction:  lastAction,
-		Config:           cfg,
-		Runtime:          rt,
+		DaemonRunning:         g.isDaemonMode,
+		DaemonPID:             os.Getpid(),
+		Elevated:              winplatform.IsProcessElevated(),
+		TaskInstalled:         winplatform.IsScheduledTaskInstalled(),
+		ExeInstalled:          exeStatErr == nil,
+		InstalledExePath:      g.store.InstalledExePath(),
+		LeigodDir:             leigodDir,
+		AsarPath:              asarPath,
+		AsarExists:            asarValid,
+		ZeroInvasionActive:    asarValid,
+		LeigodRunning:         procSnap.Running,
+		MainWindowVisible:     procSnap.HasVisibleMainWindow,
+		HasToken:              tok != "",
+		TokenMasked:           maskToken(tok),
+		TokenSource:           tokSrc,
+		MonitorState:          monState,
+		CountdownRemainingSec: remainSec,
+		LastGuardAction:       lastAction,
+		Config:                cfg,
+		Runtime:               rt,
 	}
 }
 
@@ -211,6 +249,8 @@ func (g *Guardian) HandleSystemShutdown(reason string) {
 	g.store.AppendLog("捕获系统关机/注销事件 (" + reason + ")，开始执行停止加速与暂停时长...")
 
 	tok, src := g.ResolveEffectiveToken()
+	_ = winplatform.TerminateLeigodProcesses()
+
 	if tok != "" {
 		ctx, cancel := context.WithTimeout(context.Background(), 3800*time.Millisecond)
 		res, err := g.shutdownClient.PauseWithRetry(ctx, tok, 2)
@@ -227,18 +267,18 @@ func (g *Guardian) HandleSystemShutdown(reason string) {
 			_ = g.store.SaveRuntimeState(rt)
 		}
 	} else {
-		g.store.AppendLog("关机暂停提示: 本地尚无缓存 account_token，直接关闭雷神进程")
+		g.store.AppendLog("关机暂停提示: 本地尚无缓存 account_token，已关闭雷神进程")
 	}
-
-	_ = winplatform.TerminateLeigodProcesses()
-	g.store.AppendLog("系统关机前已清理并关闭雷神相关进程")
 }
 
-// PauseNow triggers an immediate cloud pause using the stored or provided token.
-func (g *Guardian) PauseNow(ctx context.Context, reason string) (*leigodapi.PauseResult, error) {
+// StopLeigodAndPauseNow terminates Leigod/SDK processes (stopping acceleration) and pauses cloud billing time.
+func (g *Guardian) StopLeigodAndPauseNow(ctx context.Context, reason string, killLeigod bool) (*leigodapi.PauseResult, error) {
 	tok, _ := g.ResolveEffectiveToken()
+	if killLeigod {
+		_ = winplatform.TerminateLeigodProcesses()
+	}
 	if tok == "" {
-		return nil, errors.New("当前尚未获取到雷神登录 Token（请先正常打开一次已登录的雷神，或在下方粘贴 Token）")
+		return nil, errors.New("当前尚未获取到雷神登录凭证（请先打开一次已登录的雷神客户端，或在面板底部粘贴验证）")
 	}
 	res, err := g.apiClient.PauseWithRetry(ctx, tok, 2)
 	if err != nil {
@@ -250,8 +290,12 @@ func (g *Guardian) PauseNow(ctx context.Context, reason string) (*leigodapi.Paus
 	rt.LastPauseReason = reason
 	rt.LastPauseUnix = time.Now().Unix()
 	_ = g.store.SaveRuntimeState(rt)
-	g.setGuardAction("云端暂停执行成功: " + res.Message)
+	g.setGuardAction(fmt.Sprintf("已完成停止与暂停 (%s): %s", reason, res.Message))
 	return res, nil
+}
+
+func (g *Guardian) PauseNow(ctx context.Context, reason string) (*leigodapi.PauseResult, error) {
+	return g.StopLeigodAndPauseNow(ctx, reason, false)
 }
 
 func (g *Guardian) QueryAccountInfo(ctx context.Context) (*leigodapi.UserInfo, error) {
@@ -282,58 +326,12 @@ func (g *Guardian) SaveManualToken(ctx context.Context, rawToken string) (*leigo
 	return info, nil
 }
 
-// PatchNow injects plugin.js into resources/app.asar. If restartIfRunning is true and leigod.exe is running,
-// it pauses time, closes leigod.exe, patches app.asar, and relaunches Leigod cleanly.
-func (g *Guardian) PatchNow(restartIfRunning bool) error {
-	cfg, err := g.store.LoadConfig()
-	if err != nil {
-		return err
-	}
-	leigodDir, asarPath, ok := g.ResolveLeigodDir(&cfg)
-	if !ok {
-		return errors.New("未找到雷神加速器安装目录（请在面板中确认包含 resources\\app.asar 的安装路径）")
-	}
-
-	running, _ := winplatform.IsLeigodRunning()
-	if running {
-		if !restartIfRunning {
-			g.mu.Lock()
-			g.pendingRepatch = true
-			g.mu.Unlock()
-			return errors.New("检测到雷神正在运行并占用 app.asar；请选择「重启雷神并立即注入」或关闭雷神后自动完成")
-		}
-		ctx, cancel := context.WithTimeout(context.Background(), 3*time.Second)
-		_, _ = g.PauseNow(ctx, "before-repatch-restart")
-		cancel()
-		_ = winplatform.TerminateLeigodProcesses()
-		time.Sleep(1200 * time.Millisecond)
-	}
-
-	if err := asar.Patch(asarPath, payload.PluginJS); err != nil {
-		return err
-	}
-
-	nowStr := time.Now().Format("2006-01-02 15:04:05")
-	if st, sErr := os.Stat(asarPath); sErr == nil {
-		g.mu.Lock()
-		g.lastAsarModNano = st.ModTime().UnixNano()
-		g.lastAsarSize = st.Size()
-		g.cachedPatched = true
-		g.pendingRepatch = false
-		g.lastRepatchAt = nowStr
-		g.mu.Unlock()
-	}
-	g.setGuardAction("已成功向雷神 app.asar 注入自动停加速与暂停补丁")
-
-	if running && restartIfRunning {
-		_ = winplatform.LaunchLeigodClient(leigodDir)
-	}
-	return nil
-}
-
-// RunWatchLoop runs inside --daemon mode, monitoring Leigod updates and abnormal process exits.
+// RunWatchLoop runs inside --daemon mode: zero-invasion Win32 window close interception,
+// process exit fallback, and real-time game exit countdown auto-pause.
 func (g *Guardian) RunWatchLoop(ctx context.Context) {
-	g.store.AppendLog("无感后台守护循环已启动 (轮询周期 3s)")
+	_ = g.EnsureCleanOfficialAsar()
+	_, _ = g.ResolveEffectiveToken()
+	g.store.AppendLog("零侵入无感后台守护循环已启动 (兼容 verify_app_asar=1 官方校验)")
 	g.watchTick()
 
 	ticker := time.NewTicker(WatchInterval)
@@ -356,110 +354,155 @@ func (g *Guardian) watchTick() {
 	if err != nil {
 		return
 	}
-	running, runningDir := winplatform.IsLeigodRunning()
-	if runningDir != "" && cfg.LeigodDir != runningDir {
-		if root, _, ok := locator.ValidateLeigodDir(runningDir); ok {
+	procSnap := winplatform.InspectLeigodState()
+	if procSnap.ExeDir != "" && cfg.LeigodDir != procSnap.ExeDir {
+		if root, _, ok := locator.ValidateLeigodDir(procSnap.ExeDir); ok {
 			cfg.LeigodDir = root
 			_, _ = g.store.SaveConfig(cfg)
+		}
+	}
+	leigodDir, _, hasDir := g.ResolveLeigodDir(&cfg)
+
+	var logState llog.ParsedLogState
+	if hasDir {
+		logState = llog.ScanLeigodLogs(leigodDir)
+		if logState.LatestToken != "" {
+			rt, _ := g.store.LoadRuntimeState()
+			if rt.AccountToken != logState.LatestToken {
+				rt.AccountToken = logState.LatestToken
+				rt.TokenSource = "leigod_llogs"
+				rt.TokenUpdatedAt = time.Now().Format(time.RFC3339)
+				_ = g.store.SaveRuntimeState(rt)
+			}
 		}
 	}
 
 	g.mu.Lock()
 	wasRunning := g.wasLeigodRunning
-	g.wasLeigodRunning = running
-	g.mu.Unlock()
+	hadWin := g.hadVisibleMainWindow
 
-	// Fallback 1: If leigod.exe just exited without internal plugin recording a pause in the last 14s
-	// (e.g. crashed, killed via Task Manager, or first run immediately after an in-app update),
-	// call cloud /api/user/pause automatically!
-	if wasRunning && !running {
-		rt, rErr := g.store.LoadRuntimeState()
-		nowUnix := time.Now().Unix()
-		if rErr == nil && (nowUnix-rt.LastPauseUnix > RecentCleanPauseWindowSec) {
-			if tok, _ := g.ResolveEffectiveToken(); tok != "" {
-				pCtx, cancel := context.WithTimeout(context.Background(), 4*time.Second)
-				res, pErr := g.apiClient.PauseWithRetry(pCtx, tok, 2)
+	if !procSnap.Running {
+		g.wasLeigodRunning = false
+		g.hadVisibleMainWindow = false
+		g.hiddenWindowTicks = 0
+		g.monitorState = "idle"
+		g.graceDeadlineUnix = 0
+		g.mu.Unlock()
+
+		// Case 1: leigod.exe just exited (e.g. user exited via tray or direct close)
+		if wasRunning {
+			_ = winplatform.TerminateLeigodProcesses() // clean up residual leishenSdk.exe
+			rt, rErr := g.store.LoadRuntimeState()
+			nowUnix := time.Now().Unix()
+			if rErr == nil && (nowUnix-rt.LastPauseUnix > RecentCleanPauseWindowSec) && !logState.LastManualPauseHit {
+				pCtx, cancel := context.WithTimeout(context.Background(), 4500*time.Millisecond)
+				_, _ = g.StopLeigodAndPauseNow(pCtx, "leigod-exit", false)
 				cancel()
-				if pErr == nil {
-					rt.IsAccelerating = false
-					rt.LastPauseAt = time.Now().Format(time.RFC3339)
-					rt.LastPauseReason = "guardian-process-exit-fallback"
-					rt.LastPauseUnix = nowUnix
-					_ = g.store.SaveRuntimeState(rt)
-					g.setGuardAction("检测到雷神退出且未触发内部暂停，外部守护已自动兜底: " + res.Message)
-				} else {
-					g.store.AppendLog(fmt.Sprintf("雷神退出外部兜底暂停失败: %v", pErr))
-				}
+			}
+		}
+		return
+	}
+
+	g.wasLeigodRunning = true
+
+	// Case 2: Track Leigod main window visibility -> intercept clicking × (hide-to-tray)!
+	// Note: Minimizing via '_' keeps HasVisibleMainWindow == true (via GetWindowPlacement),
+	// whereas clicking '×' hides the window to tray (HasVisibleMainWindow becomes false).
+	if procSnap.HasVisibleMainWindow {
+		g.hadVisibleMainWindow = true
+		g.hiddenWindowTicks = 0
+	} else if hadWin && cfg.CloseAction == config.CloseActionExitAndPause {
+		g.hiddenWindowTicks++
+		if g.hiddenWindowTicks >= HiddenTrayConfirmTicks {
+			g.wasLeigodRunning = false
+			g.hadVisibleMainWindow = false
+			g.hiddenWindowTicks = 0
+			g.monitorState = "idle"
+			g.graceDeadlineUnix = 0
+			g.mu.Unlock()
+
+			g.store.AppendLog("检测到点击 × 关闭雷神主窗口（拦截最小化到托盘），立即停止加速、暂停时长并彻底退出")
+			pCtx, cancel := context.WithTimeout(context.Background(), 4500*time.Millisecond)
+			_, _ = g.StopLeigodAndPauseNow(pCtx, "window-x-close", true)
+			cancel()
+			return
+		}
+	}
+
+	// Case 3: Game process exit countdown auto-pause (when accelerating)
+	if !cfg.GameMonitorEnabled || !logState.IsAccelerating {
+		g.monitorState = "idle"
+		g.graceDeadlineUnix = 0
+		g.mu.Unlock()
+		return
+	}
+
+	// Check if excluded platform ID
+	for _, exID := range cfg.ExcludedGameIDs {
+		if logState.CurrentGameID == exID {
+			g.monitorState = "idle"
+			g.graceDeadlineUnix = 0
+			g.mu.Unlock()
+			return
+		}
+	}
+
+	targetExes := llog.ResolveProcessesForGame(logState.CurrentGameID, cfg.CustomGameProcesses)
+	gameRunning := procSnap.HasSteamGameRunning
+	if !gameRunning {
+		for _, exe := range targetExes {
+			if procSnap.RunningProcesses[exe] {
+				gameRunning = true
+				break
 			}
 		}
 	}
-
-	// Self-Healing 2: Watch resources/app.asar for official Leigod updates overwriting our patch!
-	if !cfg.AutoRepatchOnUpdate {
-		return
-	}
-	_, asarPath, ok := g.ResolveLeigodDir(&cfg)
-	if !ok {
-		return
-	}
-	st, err := os.Stat(asarPath)
-	if err != nil {
+	// If neither Steam game nor known process rule exists for this game_id, do not false-pause!
+	if len(targetExes) == 0 && !procSnap.HasSteamGameRunning && g.monitorState != "counting" {
+		g.monitorState = "unmapped"
+		g.mu.Unlock()
 		return
 	}
 
-	g.mu.Lock()
-	unchanged := st.ModTime().UnixNano() == g.lastAsarModNano && st.Size() == g.lastAsarSize && !g.pendingRepatch
+	nowUnix := time.Now().Unix()
+	if gameRunning {
+		g.monitorState = "active"
+		g.graceDeadlineUnix = 0
+		g.mu.Unlock()
+		return
+	}
+
+	// Game is not running while acceleration is active -> start or advance grace countdown!
+	if g.graceDeadlineUnix == 0 {
+		g.monitorState = "counting"
+		g.graceDeadlineUnix = nowUnix + int64(cfg.GracePeriodSeconds)
+		g.mu.Unlock()
+		g.store.AppendLog(fmt.Sprintf("未检测到目标游戏运行 (%s)，进入 %d 秒自动停加速+暂停倒计时",
+			firstNonEmpty(logState.CurrentGameName, fmt.Sprintf("game_id=%d", logState.CurrentGameID)),
+			cfg.GracePeriodSeconds))
+		return
+	}
+
+	if nowUnix >= g.graceDeadlineUnix {
+		g.wasLeigodRunning = false
+		g.hadVisibleMainWindow = false
+		g.hiddenWindowTicks = 0
+		g.monitorState = "idle"
+		g.graceDeadlineUnix = 0
+		g.mu.Unlock()
+
+		g.store.AppendLog("游戏退出宽限倒计时结束，自动停止雷神加速并暂停账号时长")
+		pCtx, cancel := context.WithTimeout(context.Background(), 4500*time.Millisecond)
+		_, _ = g.StopLeigodAndPauseNow(pCtx, "game-exit-countdown", true)
+		cancel()
+		return
+	}
+
 	g.mu.Unlock()
-	if unchanged {
-		return
-	}
-
-	patched, _, iErr := asar.InspectStatus(asarPath)
-	if iErr != nil {
-		return
-	}
-	if patched {
-		g.mu.Lock()
-		g.lastAsarModNano = st.ModTime().UnixNano()
-		g.lastAsarSize = st.Size()
-		g.cachedPatched = true
-		g.pendingRepatch = false
-		g.mu.Unlock()
-		return
-	}
-
-	// app.asar is UNPATCHED (either fresh install or overwritten by Leigod auto-update!)
-	if running {
-		g.mu.Lock()
-		alreadyPending := g.pendingRepatch
-		g.pendingRepatch = true
-		g.cachedPatched = false
-		g.mu.Unlock()
-		if !alreadyPending {
-			g.setGuardAction("检测到雷神更新覆盖了 app.asar（当前运行中由外部守护兜底，关闭雷神后将自动重注入）")
-		}
-		return
-	}
-
-	// Leigod is not locking app.asar -> immediately self-heal!
-	if pErr := asar.Patch(asarPath, payload.PluginJS); pErr != nil {
-		g.store.AppendLog(fmt.Sprintf("自动重注入 app.asar 暂未成功 (稍后重试): %v", pErr))
-		return
-	}
-	if newSt, sErr := os.Stat(asarPath); sErr == nil {
-		g.mu.Lock()
-		g.lastAsarModNano = newSt.ModTime().UnixNano()
-		g.lastAsarSize = newSt.Size()
-		g.cachedPatched = true
-		g.pendingRepatch = false
-		g.lastRepatchAt = time.Now().Format("2006-01-02 15:04:05")
-		g.mu.Unlock()
-	}
-	g.setGuardAction("检测到雷神更新或未注入状态，已自动完成 app.asar 离线重注入")
 }
 
-// PerformElevatedInstall copies current executable to %LOCALAPPDATA%\LeigodAutoPause,
-// patches app.asar, registers the HighestAvailable Logon Scheduled Task, and starts the daemon.
+// PerformElevatedInstall deploys LeigodAutoPause.exe to %LOCALAPPDATA%\LeigodAutoPause,
+// ensures app.asar is clean official original, registers HighestAvailable Scheduled Task, and starts daemon.
 func PerformElevatedInstall(store *config.Store, customLeigodDir string) error {
 	if err := store.EnsureDir(); err != nil {
 		return err
@@ -486,11 +529,8 @@ func PerformElevatedInstall(store *config.Store, customLeigodDir string) error {
 	}
 
 	guard := NewGuardian(store, false)
-	if _, _, ok := guard.ResolveLeigodDir(&cfg); ok {
-		if pErr := guard.PatchNow(true); pErr != nil {
-			store.AppendLog(fmt.Sprintf("安装阶段注入提示: %v", pErr))
-		}
-	}
+	_ = guard.EnsureCleanOfficialAsar()
+	_, _ = guard.ResolveEffectiveToken()
 
 	if err := winplatform.InstallScheduledTask(dstExe); err != nil {
 		return err
@@ -498,30 +538,17 @@ func PerformElevatedInstall(store *config.Store, customLeigodDir string) error {
 	if err := winplatform.StartScheduledTask(); err != nil {
 		return err
 	}
-	store.AppendLog("已完成永久守护安装、app.asar 注入与开机无感自启注册")
+	store.AppendLog("已完成零侵入永久守护安装与开机无感自启注册")
 	return nil
 }
 
-// PerformElevatedUninstall stops any running daemon, deletes Scheduled Task, restores original app.asar,
-// and cleans up daemon endpoint.
+// PerformElevatedUninstall stops daemon, deletes Scheduled Task, and restores app.asar if ever modified.
 func PerformElevatedUninstall(store *config.Store) error {
 	_ = winplatform.UninstallScheduledTask()
-
-	cfg, _ := store.LoadConfig()
 	guard := NewGuardian(store, false)
-	if _, asarPath, ok := guard.ResolveLeigodDir(&cfg); ok {
-		running, _ := winplatform.IsLeigodRunning()
-		if running {
-			_ = winplatform.TerminateLeigodProcesses()
-			time.Sleep(1000 * time.Millisecond)
-		}
-		if rErr := asar.Restore(asarPath); rErr != nil {
-			store.AppendLog(fmt.Sprintf("还原原版 app.asar 警告: %v", rErr))
-		} else {
-			store.AppendLog("已将雷神 app.asar 完整还原为官方原版")
-		}
-	}
+	_ = guard.EnsureCleanOfficialAsar()
 	store.RemoveDaemonEndpoint()
+	store.AppendLog("已卸载开机自启计划任务并停止后台守护")
 	return nil
 }
 
@@ -549,7 +576,6 @@ func copyExecutableFile(src, dst string) error {
 	_ = out.Close()
 
 	if err := os.Rename(tmpDst, dst); err != nil {
-		// If previous daemon exe is running, rename old exe aside on Windows NTFS (Windows allows renaming running .exe!)
 		oldTrash := dst + ".old"
 		_ = os.Remove(oldTrash)
 		_ = os.Rename(dst, oldTrash)

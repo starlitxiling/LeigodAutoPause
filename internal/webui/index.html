@@ -522,7 +522,7 @@
     <header class="top-header">
       <div>
         <h1 class="brand-title">雷神加速器 · 自动停加速与暂停守护</h1>
-        <p class="brand-subtitle">点 × 关闭即停加速并暂停时长 · 关机自动拦截防漏 · 官方更新后自动无感重注入</p>
+        <p class="brand-subtitle">零侵入原版守护（零闪退 · 永久免疫官方更新）· 点 × 即停加速并暂停时长 · 关机自动防漏</p>
       </div>
       <div class="header-actions">
         <button type="button" class="btn-secondary" id="btn-open-logs">查看运行日志</button>
@@ -551,14 +551,14 @@
           <div class="metric-note" id="note-daemon">检测计划任务中</div>
         </div>
         <div class="metric-box">
-          <div class="metric-label">雷神内部补丁 (app.asar)</div>
+          <div class="metric-label">客户端监听与游戏监控</div>
           <div class="metric-value" id="val-asar"><span class="skeleton-block" style="width:90px;"></span></div>
-          <div class="metric-note" id="note-asar">随客户端更新自动自愈</div>
+          <div class="metric-note" id="note-asar">零侵入原版 · 兼容完整性校验</div>
         </div>
         <div class="metric-box">
           <div class="metric-label">账号时长与关机凭证</div>
           <div class="metric-value" id="val-token"><span class="skeleton-block" style="width:90px;"></span></div>
-          <div class="metric-note" id="note-token">打开雷神自动同步</div>
+          <div class="metric-note" id="note-token">从雷神日志自动同步</div>
         </div>
       </div>
 
@@ -566,7 +566,6 @@
         <div class="cta-hint" id="last-action-text">准备就绪</div>
         <div class="btn-group">
           <button type="button" class="btn-secondary" id="btn-query-time">查询云端时长</button>
-          <button type="button" class="btn-secondary" id="btn-repatch">重新注入补丁</button>
           <button type="button" class="btn-primary" id="btn-primary-cta">正在加载...</button>
         </div>
       </div>
@@ -592,7 +591,7 @@
       <div class="form-row">
         <div class="row-info">
           <div class="row-title">游戏退出后倒计时自动停加速并暂停</div>
-          <div class="row-desc">在雷神顶部搜索栏右侧显示状态胶囊（支持在雷神内直接一键开关或绑定进程）</div>
+          <div class="row-desc">自动识别当前加速游戏（含无畏契约、Steam 游戏库等），游戏关闭达宽限时间后自动停加速并暂停</div>
         </div>
         <input type="checkbox" id="chk-game-monitor" class="switch-checkbox" checked aria-label="开启游戏进程退出倒计时自动暂停" />
       </div>
@@ -608,14 +607,6 @@
           <option value="600" selected>10 分钟（默认）</option>
           <option value="900">15 分钟</option>
         </select>
-      </div>
-
-      <div class="form-row">
-        <div class="row-info">
-          <div class="row-title">雷神更新覆盖后自动无感重注入</div>
-          <div class="row-desc">守护进程每 3 秒检测 app.asar 指纹变化，官方升级后自动恢复插件无需手动干预</div>
-        </div>
-        <input type="checkbox" id="chk-auto-repatch" class="switch-checkbox" checked aria-label="开启更新后自动重注入" />
       </div>
 
       <div class="form-row" style="align-items:flex-start;flex-direction:column;gap:6px;">
@@ -645,25 +636,21 @@
     </section>
 
     <footer class="footer-bar">
-      <span id="footer-meta">独立安装目录 · 零外网依赖离线注入引擎</span>
-      <button type="button" class="btn-danger-ghost" id="btn-open-uninstall">卸载守护并还原原版雷神</button>
+      <span id="footer-meta">零侵入系统级守护 · 不修改雷神任何客户端文件</span>
+      <button type="button" class="btn-danger-ghost" id="btn-open-uninstall">卸载开机自启守护</button>
     </footer>
   </div>
 
   <!-- Right Slide-out Log Inspector Drawer -->
   <dialog id="log-drawer" class="drawer-dialog" closedby="any" aria-labelledby="drawer-heading">
     <div class="drawer-header">
-      <h1 class="drawer-title" id="drawer-heading">运行与注入诊断日志</h1>
+      <h1 class="drawer-title" id="drawer-heading">守护运行诊断日志</h1>
       <div style="display:flex;gap:8px;">
         <button type="button" class="btn-secondary" id="btn-refresh-logs">刷新日志</button>
         <form method="dialog" style="margin:0;">
           <button type="submit" class="btn-ghost" autofocus>关闭</button>
         </form>
       </div>
-    </div>
-    <div class="drawer-tabs" role="tablist">
-      <button type="button" class="tab-pill active" id="tab-guardian" role="tab" aria-selected="true">后台守护日志</button>
-      <button type="button" class="tab-pill" id="tab-plugin" role="tab" aria-selected="false">雷神内部插件日志</button>
     </div>
     <div class="drawer-body" id="log-container">
       <div class="empty-box">正在读取日志...</div>
@@ -672,13 +659,13 @@
 
   <!-- Destructive Uninstall Confirmation Modal -->
   <dialog id="uninstall-dialog" class="confirm-dialog" closedby="closerequest" aria-labelledby="uninstall-title">
-    <h1 id="uninstall-title" style="margin:0 0 8px;font-size:17px;font-weight:600;">确认卸载守护并还原雷神？</h1>
+    <h1 id="uninstall-title" style="margin:0 0 8px;font-size:17px;font-weight:600;">确认卸载开机自启守护？</h1>
     <p style="margin:0 0 20px;font-size:13px;color:var(--text-secondary);">
-      这将移除 Windows 开机自启计划任务，停止后台守护进程，并将雷神加速器的 <code>resources\app.asar</code> 完整恢复为官方未修改原版。
+      这将移除 Windows 开机自启计划任务并停止后台守护进程。卸载后关闭雷神或关机将不再自动暂停账号时长。
     </p>
     <form method="dialog" style="display:flex;justify-content:flex-end;gap:10px;margin:0;">
       <button type="submit" value="cancel" class="btn-secondary" autofocus>保留守护</button>
-      <button type="button" id="btn-confirm-uninstall" class="btn-danger-ghost">确认卸载并还原</button>
+      <button type="button" id="btn-confirm-uninstall" class="btn-danger-ghost">确认卸载守护</button>
     </form>
   </dialog>
 
@@ -745,18 +732,22 @@
         return h + " 小时 " + String(m).padStart(2, "0") + " 分";
       }
 
+      function formatMMSS(sec) {
+        const s = Math.max(0, Number(sec) || 0);
+        const m = String(Math.floor(s / 60)).padStart(2, "0");
+        const r = String(s % 60).padStart(2, "0");
+        return m + ":" + r;
+      }
+
       function renderStatus(snap, populateInputs = false) {
         latestSnap = snap;
-        const fullyGuarded = snap.task_installed && snap.asar_patched;
+        const fullyGuarded = snap.task_installed && snap.zero_invasion_active;
         const badge = document.getElementById("overall-badge");
         const badgeText = document.getElementById("overall-badge-text");
 
         if (fullyGuarded) {
           badge.className = "status-pill ok";
-          badgeText.textContent = "全链路守护已生效";
-        } else if (snap.task_installed && snap.pending_repatch) {
-          badge.className = "status-pill warn";
-          badgeText.textContent = "等待雷神重启完成重注入";
+          badgeText.textContent = "零侵入守护已生效 · 免疫更新";
         } else {
           badge.className = "status-pill warn";
           badgeText.textContent = "尚未完成永久守护安装";
@@ -765,20 +756,23 @@
         document.getElementById("val-daemon").textContent =
           snap.daemon_running && snap.task_installed ? "运行中 · 开机自启" : (snap.task_installed ? "计划任务已注册" : "待安装");
         document.getElementById("note-daemon").textContent =
-          snap.daemon_running ? ("PID " + snap.daemon_pid + (snap.elevated ? " · 管理员权限" : "")) : "双击下方主按钮一键部署";
+          snap.daemon_running ? ("PID " + snap.daemon_pid + (snap.elevated ? " · 管理员权限" : "")) : "点击下方主按钮一键部署";
 
         if (!snap.asar_exists) {
           document.getElementById("val-asar").textContent = "未定位到雷神目录";
           document.getElementById("note-asar").textContent = "请在下方核对安装路径";
-        } else if (snap.asar_patched) {
-          document.getElementById("val-asar").textContent = "已注入 · 随更新自愈";
-          document.getElementById("note-asar").textContent = snap.last_repatch_at ? ("最近注入 " + snap.last_repatch_at) : "内部关闭与进程钩子正常";
-        } else if (snap.pending_repatch) {
-          document.getElementById("val-asar").textContent = "待关闭雷神后重注入";
-          document.getElementById("note-asar").textContent = "当前由外部进程监控兜底";
+        } else if (snap.monitor_state === "active") {
+          document.getElementById("val-asar").textContent = "监控游戏中";
+          document.getElementById("note-asar").textContent = snap.runtime && snap.runtime.current_game_name ? ("当前加速: " + snap.runtime.current_game_name) : "游戏进程运行正常";
+        } else if (snap.monitor_state === "counting") {
+          document.getElementById("val-asar").textContent = "退出倒计时 " + formatMMSS(snap.countdown_remaining_sec);
+          document.getElementById("note-asar").textContent = "倒计时结束自动停加速并暂停";
+        } else if (snap.leigod_running) {
+          document.getElementById("val-asar").textContent = "监听雷神窗口中";
+          document.getElementById("note-asar").textContent = "点 × 或退出即停加速并暂停";
         } else {
-          document.getElementById("val-asar").textContent = "未注入补丁";
-          document.getElementById("note-asar").textContent = "点击安装或重新注入即可启用";
+          document.getElementById("val-asar").textContent = "原版零侵入待命";
+          document.getElementById("note-asar").textContent = "兼容官方校验 · 零闪退风险";
         }
 
         document.getElementById("val-token").textContent =
@@ -796,11 +790,8 @@
         if (!snap.task_installed || !snap.exe_installed) {
           primaryBtn.textContent = "一键安装并开启永久守护";
           primaryBtn.dataset.mode = "install";
-        } else if (!snap.asar_patched) {
-          primaryBtn.textContent = snap.leigod_running ? "重启雷神并立即注入补丁" : "立即注入雷神补丁";
-          primaryBtn.dataset.mode = "repatch_force";
         } else {
-          primaryBtn.textContent = "立即暂停账号时长";
+          primaryBtn.textContent = snap.leigod_running ? "立即停止加速并暂停时长" : "立即暂停账号时长";
           primaryBtn.dataset.mode = "pause_now";
         }
 
@@ -812,7 +803,6 @@
           if ([...selGrace.options].some((o) => o.value === gSec)) {
             selGrace.value = gSec;
           }
-          document.getElementById("chk-auto-repatch").checked = Boolean(snap.config.auto_repatch_on_update);
           document.getElementById("inp-leigod-dir").value = snap.leigod_dir || "";
         }
 
@@ -842,38 +832,20 @@
         clearBanner();
         try {
           if (mode === "install") {
-            btn.textContent = "正在提权安装并注入...";
+            btn.textContent = "正在提权安装守护...";
             const dirVal = document.getElementById("inp-leigod-dir").value.trim();
             const res = await apiCall("/api/install", "POST", { leigod_dir: dirVal });
-            showBanner("success", res.message || "安装并注入成功！");
-          } else if (mode === "repatch_force") {
-            btn.textContent = "正在注入 app.asar...";
-            const res = await apiCall("/api/repatch", "POST", { restart_leigod: true });
-            showBanner("success", res.message || "补丁注入完成！");
+            showBanner("success", res.message || "永久守护安装成功！");
           } else {
-            btn.textContent = "正在请求云端暂停...";
-            const res = await apiCall("/api/pause-now", "POST", {});
-            showBanner("success", "暂停操作完成：" + (res.result ? res.result.message : "成功"));
+            btn.textContent = "正在停止并请求云端暂停...";
+            const killRunning = Boolean(latestSnap && latestSnap.leigod_running);
+            const res = await apiCall("/api/pause-now", "POST", { kill_leigod: killRunning });
+            showBanner("success", "操作完成：" + (res.result ? res.result.message : "成功"));
           }
           await loadStatus(true);
         } catch (err) {
           showBanner("error", err.message);
           btn.textContent = prevText;
-          btn.disabled = false;
-        }
-      });
-
-      document.getElementById("btn-repatch").addEventListener("click", async (ev) => {
-        const btn = ev.currentTarget;
-        btn.disabled = true;
-        clearBanner();
-        try {
-          const res = await apiCall("/api/repatch", "POST", { restart_leigod: true });
-          showBanner("success", res.message || "重新注入完成");
-          await loadStatus(false);
-        } catch (err) {
-          showBanner("error", err.message);
-        } finally {
           btn.disabled = false;
         }
       });
@@ -905,9 +877,9 @@
             close_action: document.getElementById("sel-close-action").value,
             game_monitor_enabled: document.getElementById("chk-game-monitor").checked,
             grace_period_seconds: Number(document.getElementById("sel-grace-sec").value) || 600,
-            auto_repatch_on_update: document.getElementById("chk-auto-repatch").checked
+            auto_repatch_on_update: true
           });
-          showBanner("success", "守护策略与路径配置已保存（实时同步至雷神内部插件）");
+          showBanner("success", "守护策略与路径配置已保存并实时生效");
           await loadStatus(true);
         } catch (err) {
           showBanner("error", err.message);
@@ -941,13 +913,11 @@
       // Log Inspector Drawer
       const logDrawer = document.getElementById("log-drawer");
       const logContainer = document.getElementById("log-container");
-      const tabGuardian = document.getElementById("tab-guardian");
-      const tabPlugin = document.getElementById("tab-plugin");
 
       function renderActiveLogs() {
-        const list = activeLogTab === "guardian" ? (cachedLogs.guardian_logs || []) : (cachedLogs.plugin_logs || []);
+        const list = cachedLogs.guardian_logs || [];
         if (!list.length) {
-          logContainer.innerHTML = '<div class="empty-box">暂无该模块的运行日志记录</div>';
+          logContainer.innerHTML = '<div class="empty-box">暂无运行日志记录</div>';
           return;
         }
         logContainer.innerHTML = "";
@@ -977,24 +947,6 @@
 
       document.getElementById("btn-refresh-logs").addEventListener("click", fetchLogs);
 
-      tabGuardian.addEventListener("click", () => {
-        activeLogTab = "guardian";
-        tabGuardian.classList.add("active");
-        tabGuardian.setAttribute("aria-selected", "true");
-        tabPlugin.classList.remove("active");
-        tabPlugin.setAttribute("aria-selected", "false");
-        renderActiveLogs();
-      });
-
-      tabPlugin.addEventListener("click", () => {
-        activeLogTab = "plugin";
-        tabPlugin.classList.add("active");
-        tabPlugin.setAttribute("aria-selected", "true");
-        tabGuardian.classList.remove("active");
-        tabGuardian.setAttribute("aria-selected", "false");
-        renderActiveLogs();
-      });
-
       // Uninstall Confirmation Modal
       const uninstallDialog = document.getElementById("uninstall-dialog");
       document.getElementById("btn-open-uninstall").addEventListener("click", () => {
@@ -1020,7 +972,7 @@
       });
 
       loadStatus(true);
-      setInterval(() => { loadStatus(false); }, 5000);
+      setInterval(() => { loadStatus(false); }, 2500);
     })();
   </script>
 </body>

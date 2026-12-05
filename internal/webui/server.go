@@ -66,7 +66,6 @@ func NewServer(guardian *daemon.Guardian, fixedSecret string) (*Server, error) {
 	mux.HandleFunc("/api/status", s.requireAuth(s.handleStatus))
 	mux.HandleFunc("/api/config", s.requireAuth(s.handleSaveConfig))
 	mux.HandleFunc("/api/install", s.requireAuth(s.handleInstall))
-	mux.HandleFunc("/api/repatch", s.requireAuth(s.handleRepatch))
 	mux.HandleFunc("/api/pause-now", s.requireAuth(s.handlePauseNow))
 	mux.HandleFunc("/api/account-info", s.requireAuth(s.handleAccountInfo))
 	mux.HandleFunc("/api/save-token", s.requireAuth(s.handleSaveToken))
@@ -228,39 +227,7 @@ func (s *Server) handleInstall(w http.ResponseWriter, r *http.Request) {
 	time.Sleep(800 * time.Millisecond)
 	writeJSON(w, http.StatusOK, map[string]any{
 		"ok":      true,
-		"message": "已成功安装永久守护服务、注入雷神补丁并开启开机无感自启",
-	})
-}
-
-func (s *Server) handleRepatch(w http.ResponseWriter, r *http.Request) {
-	if r.Method != http.MethodPost {
-		writeJSON(w, http.StatusMethodNotAllowed, map[string]any{"ok": false, "error": "method not allowed"})
-		return
-	}
-	var req struct {
-		RestartLeigod bool `json:"restart_leigod"`
-	}
-	_ = json.NewDecoder(r.Body).Decode(&req)
-
-	if winplatform.IsProcessElevated() {
-		if err := s.guardian.PatchNow(req.RestartLeigod); err != nil {
-			writeJSON(w, http.StatusBadRequest, map[string]any{"ok": false, "error": err.Error()})
-			return
-		}
-	} else {
-		args := []string{"--elevated-repatch"}
-		if req.RestartLeigod {
-			args = append(args, "--restart-leigod")
-		}
-		if err := winplatform.RunElevatedSelf(args); err != nil {
-			writeJSON(w, http.StatusInternalServerError, map[string]any{"ok": false, "error": err.Error()})
-			return
-		}
-	}
-
-	writeJSON(w, http.StatusOK, map[string]any{
-		"ok":      true,
-		"message": "已完成雷神 app.asar 离线重注入",
+		"message": "已成功启用零侵入永久守护服务并开启开机无感自启（兼容官方完整性校验，零闪退风险）",
 	})
 }
 
@@ -269,10 +236,15 @@ func (s *Server) handlePauseNow(w http.ResponseWriter, r *http.Request) {
 		writeJSON(w, http.StatusMethodNotAllowed, map[string]any{"ok": false, "error": "method not allowed"})
 		return
 	}
+	var req struct {
+		KillLeigod bool `json:"kill_leigod"`
+	}
+	_ = json.NewDecoder(r.Body).Decode(&req)
+
 	ctx, cancel := context.WithTimeout(r.Context(), 6*time.Second)
 	defer cancel()
 
-	res, err := s.guardian.PauseNow(ctx, "webui-manual-pause")
+	res, err := s.guardian.StopLeigodAndPauseNow(ctx, "webui-manual-pause", req.KillLeigod)
 	if err != nil {
 		writeJSON(w, http.StatusBadRequest, map[string]any{"ok": false, "error": err.Error()})
 		return
@@ -319,8 +291,7 @@ func (s *Server) handleLogs(w http.ResponseWriter, _ *http.Request) {
 	store := s.guardian.Store()
 	writeJSON(w, http.StatusOK, map[string]any{
 		"ok":            true,
-		"guardian_logs": store.TailLogs(store.DaemonLogPath(), 100),
-		"plugin_logs":   store.TailLogs(store.PluginLogPath(), 100),
+		"guardian_logs": store.TailLogs(store.DaemonLogPath(), 120),
 	})
 }
 

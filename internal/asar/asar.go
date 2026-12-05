@@ -262,8 +262,9 @@ func InspectStatus(asarPath string) (patched bool, hasOrigBackup bool, err error
 	return strings.Contains(string(buf), PluginMarker), hasOrigBackup, nil
 }
 
-// buildPatchedEntry combines PluginMarker, the injected plugin code, and require("./main.orig.js").
-func BuildPatchedMainJS(pluginJS string) []byte {
+// BuildPatchedMainJS combines PluginMarker, the injected plugin code, and the original main.js bootstrapper
+// directly inside dist/main/main.js so module.parent.filename seen by main.jsc remains dist/main/main.js!
+func BuildPatchedMainJS(pluginJS string, origMain []byte) []byte {
 	var sb strings.Builder
 	sb.WriteString(PluginMarker)
 	sb.WriteString("\n")
@@ -272,7 +273,8 @@ func BuildPatchedMainJS(pluginJS string) []byte {
 	sb.WriteString("\n} catch (pluginErr) {\n")
 	sb.WriteString("  try { console.error('[LeigodAutoPause] init error:', pluginErr); } catch (_) {}\n")
 	sb.WriteString("}\n")
-	sb.WriteString("require('./main.orig.js');\n")
+	sb.Write(origMain)
+	sb.WriteString("\n")
 	return []byte(sb.String())
 }
 
@@ -478,22 +480,24 @@ func Patch(asarPath string, pluginJS string) error {
 	}
 
 	overrides := make(map[string][]byte, 2)
-	// Only record main.orig.js if current main.js is NOT already patched (or if main.orig.js doesn't exist yet).
+	var origBytes []byte
+	// Only record main.orig.js if current main.js is NOT already patched.
 	if !strings.Contains(string(currentMain), PluginMarker) {
+		origBytes = currentMain
 		overrides[OrigBackupEntryPath] = currentMain
-		// Also create/refresh external .orig.bak file if no patched marker was present, as extra safety.
 		bakPath := asarPath + ".orig.bak"
 		if srcBytes, rErr := os.ReadFile(asarPath); rErr == nil && len(srcBytes) < 128*1024*1024 {
 			_ = os.WriteFile(bakPath, srcBytes, 0o644)
 		}
 	} else {
-		// Verify main.orig.js exists inside asar when updating an already-patched asar.
-		if _, origErr := ReadFile(asarPath, OrigBackupEntryPath); origErr != nil {
+		savedOrig, origErr := ReadFile(asarPath, OrigBackupEntryPath)
+		if origErr != nil {
 			return fmt.Errorf("asar has marker but %s is missing: %w", OrigBackupEntryPath, origErr)
 		}
+		origBytes = savedOrig
 	}
 
-	overrides[MainEntryPath] = BuildPatchedMainJS(pluginJS)
+	overrides[MainEntryPath] = BuildPatchedMainJS(pluginJS, origBytes)
 	return rewriteAsar(asarPath, overrides, nil)
 }
 

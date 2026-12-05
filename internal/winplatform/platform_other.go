@@ -36,6 +36,20 @@ func InstallShutdownInterceptor(_ func(reason string)) error {
 	return nil
 }
 
+type LeigodProcessSnapshot struct {
+	Running              bool
+	ExeDir               string
+	HasVisibleMainWindow bool
+	RunningProcesses     map[string]bool
+	HasSteamGameRunning  bool
+}
+
+func InspectLeigodState() LeigodProcessSnapshot {
+	return LeigodProcessSnapshot{
+		RunningProcesses: map[string]bool{},
+	}
+}
+
 func IsLeigodRunning() (bool, string) {
 	return false, ""
 }

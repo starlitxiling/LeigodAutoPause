@@ -127,7 +127,7 @@ func TestPatchIdempotentAndRestore(t *testing.T) {
 	if err != nil {
 		t.Fatalf("ReadFile patched main.js: %v", err)
 	}
-	if !strings.Contains(string(gotMain), "hook v1") || !strings.Contains(string(gotMain), "require('./main.orig.js')") {
+	if !strings.Contains(string(gotMain), "hook v1") || !strings.Contains(string(gotMain), origMain) {
 		t.Fatalf("unexpected patched main.js: %s", string(gotMain))
 	}
 

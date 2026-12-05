@@ -1,0 +1,249 @@
+package llog
+
+import (
+	"bytes"
+	"encoding/json"
+	"os"
+	"path/filepath"
+	"regexp"
+	"sort"
+	"strconv"
+	"strings"
+	"time"
+)
+
+const maxLogTailBytes = 768 * 1024
+
+var (
+	urlTokenRe  = regexp.MustCompile(`account_token=([A-Za-z0-9_\-]{18,96})`)
+	jsonTokenRe = regexp.MustCompile(`"account_token"\s*:\s*"([A-Za-z0-9_\-]{18,96})"`)
+)
+
+// CommunityGameProcesses maps Leigod game_id to known game executable names.
+var CommunityGameProcesses = map[int][]string{
+	1559: {"VALORANT-Win64-Shipping.exe"},
+	137:  {"vermintide2_dx12.exe", "vermintide2.exe"},
+	254:  {"EscapeFromTarkov.exe"},
+	5226: {"PioneerGame.exe"},
+	7288: {"Aion2.exe"},
+	2661: {"Discovery.exe", "Discovery-d.exe", "Discovery-e.exe"},
+	6338: {"F1_25.exe"},
+	188:  {"Titanfall2.exe"},
+	5406: {"EpicSeven.exe"},
+	3043: {"StarRail.exe"},
+	232:  {"HuntGame.exe"},
+	6985: {"NBA2K26.exe"},
+	1693: {"EternalReturn.exe"},
+	6546: {"BlueArchive.exe"},
+	8538: {"Nioh3.exe"},
+	230:  {"hl2.exe", "tf_win64.exe", "tf.exe"},
+	5345: {"FlightSimulator2024.exe"},
+	4684: {"deadlock.exe"},
+	8688: {"John Carpenter's Toxic Commando.exe"},
+	3219: {"Photoshop.exe", "Lightroom.exe"},
+	6536: {"PEAK.exe"},
+	6129: {"Marathon.exe"},
+	3424: {"forza_steamworks_release_final.exe"},
+	192:  {"Adjust.exe", "javaw.exe", "java.exe"},
+	2639: {"Adjust.exe", "javaw.exe", "java.exe"},
+}
+
+type ParsedLogState struct {
+	LatestToken        string
+	IsAccelerating     bool
+	CurrentGameID      int
+	CurrentGameName    string
+	LastManualPauseHit bool
+}
+
+// ScanLeigodLogs inspects the newest main-*.log and http-*.log inside <leigodDir>/resources/llogs
+// to extract the freshest account_token and real-time acceleration state without touching app.asar.
+func ScanLeigodLogs(leigodDir string) ParsedLogState {
+	var out ParsedLogState
+	if strings.TrimSpace(leigodDir) == "" {
+		return out
+	}
+	llogsDir := filepath.Join(leigodDir, "resources", "llogs")
+	entries, err := os.ReadDir(llogsDir)
+	if err != nil {
+		return out
+	}
+
+	type logFile struct {
+		name  string
+		path  string
+		mtime time.Time
+	}
+	var mainLogs []logFile
+	var httpLogs []logFile
+
+	for _, ent := range entries {
+		if ent.IsDir() {
+			continue
+		}
+		lower := strings.ToLower(ent.Name())
+		info, iErr := ent.Info()
+		if iErr != nil || info.Size() == 0 {
+			continue
+		}
+		lf := logFile{
+			name:  lower,
+			path:  filepath.Join(llogsDir, ent.Name()),
+			mtime: info.ModTime(),
+		}
+		if strings.HasPrefix(lower, "main-") && strings.HasSuffix(lower, ".log") {
+			mainLogs = append(mainLogs, lf)
+		} else if strings.HasPrefix(lower, "http-") && strings.HasSuffix(lower, ".log") {
+			httpLogs = append(httpLogs, lf)
+		}
+	}
+
+	sort.Slice(mainLogs, func(i, j int) bool { return mainLogs[i].mtime.After(mainLogs[j].mtime) })
+	sort.Slice(httpLogs, func(i, j int) bool { return httpLogs[i].mtime.After(httpLogs[j].mtime) })
+
+	if len(mainLogs) > 0 {
+		tail := readTail(mainLogs[0].path, maxLogTailBytes)
+		parseMainLogTail(tail, &out)
+	}
+	if out.LatestToken == "" && len(httpLogs) > 0 {
+		tail := readTail(httpLogs[0].path, maxLogTailBytes)
+		out.LatestToken = extractLastToken(tail)
+	}
+	return out
+}
+
+func readTail(path string, maxBytes int64) []byte {
+	f, err := os.Open(path)
+	if err != nil {
+		return nil
+	}
+	defer f.Close()
+
+	st, err := f.Stat()
+	if err != nil || st.Size() <= 0 {
+		return nil
+	}
+	size := st.Size()
+	start := int64(0)
+	if size > maxBytes {
+		start = size - maxBytes
+	}
+	buf := make([]byte, size-start)
+	n, err := f.ReadAt(buf, start)
+	if n <= 0 && err != nil {
+		return nil
+	}
+	return buf[:n]
+}
+
+func extractLastToken(data []byte) string {
+	var candidate string
+	if m := urlTokenRe.FindAllSubmatch(data, -1); len(m) > 0 {
+		candidate = string(m[len(m)-1][1])
+	}
+	if m := jsonTokenRe.FindAllSubmatch(data, -1); len(m) > 0 {
+		// Prefer whichever appears later in the byte slice:
+		idxURL := -1
+		if loc := urlTokenRe.FindAllIndex(data, -1); len(loc) > 0 {
+			idxURL = loc[len(loc)-1][0]
+		}
+		locJSON := jsonTokenRe.FindAllIndex(data, -1)
+		if len(locJSON) > 0 && locJSON[len(locJSON)-1][0] >= idxURL {
+			candidate = string(m[len(m)-1][1])
+		}
+	}
+	return strings.TrimSpace(candidate)
+}
+
+type accStatusChangePayload struct {
+	ID     any    `json:"id"`
+	Status string `json:"status"`
+	Option struct {
+		GameID       int    `json:"game_id"`
+		GameName     string `json:"game_name"`
+		AccountToken string `json:"account_token"`
+	} `json:"option"`
+}
+
+func parseMainLogTail(data []byte, out *ParsedLogState) {
+	if len(data) == 0 {
+		return
+	}
+	out.LatestToken = extractLastToken(data)
+
+	lines := bytes.Split(bytes.ReplaceAll(data, []byte("\r\n"), []byte("\n")), []byte("\n"))
+	for _, rawLine := range lines {
+		line := string(rawLine)
+		if idx := strings.Index(line, "notify [accelerating-status-change] "); idx >= 0 {
+			jsonPart := strings.TrimSpace(line[idx+len("notify [accelerating-status-change] "):])
+			var ev accStatusChangePayload
+			if json.Unmarshal([]byte(jsonPart), &ev) == nil {
+				st := strings.ToLower(strings.TrimSpace(ev.Status))
+				switch st {
+				case "running", "speeding":
+					out.IsAccelerating = true
+					out.LastManualPauseHit = false
+					if ev.Option.GameID > 0 {
+						out.CurrentGameID = ev.Option.GameID
+					} else if sID, ok := ev.ID.(string); ok {
+						if n, err := strconv.Atoi(sID); err == nil {
+							out.CurrentGameID = n
+						}
+					}
+					if ev.Option.GameName != "" {
+						out.CurrentGameName = ev.Option.GameName
+					}
+				case "normal", "stopped", "idle":
+					out.IsAccelerating = false
+				}
+			}
+			continue
+		}
+		if strings.Contains(line, "ipc handle stop-acc") {
+			out.IsAccelerating = false
+			continue
+		}
+		if strings.Contains(line, "ipc handle pause-user-time") {
+			out.IsAccelerating = false
+			out.LastManualPauseHit = true
+			continue
+		}
+	}
+}
+
+// ResolveProcessesForGame returns target .exe process names (lowercase) for a given gameId and custom map.
+func ResolveProcessesForGame(gameID int, custom map[string]string) []string {
+	if gameID <= 0 {
+		return nil
+	}
+	key := strconv.Itoa(gameID)
+	if custom != nil {
+		if raw, ok := custom[key]; ok && strings.TrimSpace(raw) != "" {
+			return splitExeList(raw)
+		}
+	}
+	if known, ok := CommunityGameProcesses[gameID]; ok {
+		out := make([]string, 0, len(known))
+		for _, p := range known {
+			out = append(out, strings.ToLower(p))
+		}
+		return out
+	}
+	return nil
+}
+
+func splitExeList(raw string) []string {
+	parts := strings.Split(raw, ",")
+	var out []string
+	for _, p := range parts {
+		p = strings.TrimSpace(strings.Trim(p, `"'`))
+		if p == "" {
+			continue
+		}
+		if !strings.HasSuffix(strings.ToLower(p), ".exe") {
+			p += ".exe"
+		}
+		out = append(out, strings.ToLower(p))
+	}
+	return out
+}
